@@ -203,60 +203,144 @@ async function getNextNatureSong(currentTitle) {
    ============================================================ */
 
 const CLOUD_ACC_NAME = "dh7lsxevl";
-window.cloudMusicCache = []; 
+const VAULT_URL = "https://music-brain.v9kt5p79d4.workers.dev/vault";
+window.cloudMusicCache = [];
+let itunesMetaVault = JSON.parse(localStorage.getItem('itunes_meta_vault_v1') || '{}');
+let vaultSyncTimer = null;
 
-async function startCloudSync() {
-    console.log("⚡️ Cloud Sync: Loading full folder into Playlist...");
+// Playlists + iTunes Stamps ko Cloudflare KV par permanent save karna
+function pushToCloudVault(includeLibrary = true, forceOverwrite = false) {
+    clearTimeout(vaultSyncTimer);
+    vaultSyncTimer = setTimeout(async () => {
+        try {
+            const payload = { metaCache: itunesMetaVault, forceOverwrite };
+            if (includeLibrary && typeof userLibrary !== 'undefined') {
+                payload.userLibrary = userLibrary;
+            }
+            await fetch(VAULT_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+            console.log("☁️ Permanent Vault Synced!");
+        } catch (e) {
+            console.warn("Vault push skipped:", e);
+        }
+    }, 1000);
+}
+
+async function pullFromCloudVault() {
     try {
+        const res = await fetch(`${VAULT_URL}?t=${Date.now()}`);
+        if (!res.ok) return false;
+        const data = await res.json();
+
+        if (data.metaCache && typeof data.metaCache === 'object') {
+            itunesMetaVault = { ...data.metaCache, ...itunesMetaVault };
+            localStorage.setItem('itunes_meta_vault_v1', JSON.stringify(itunesMetaVault));
+        }
+
+        if (data.userLibrary && data.userLibrary.playlists) {
+            const cloudPl = data.userLibrary.playlists || {};
+            const cloudPlCount = Object.keys(cloudPl).length;
+
+            if (cloudPlCount > 0) {
+                userLibrary = {
+                    songs: [...new Set([...(data.userLibrary.songs || []), ...(userLibrary.songs || [])])],
+                    favourites: [...new Set([...(data.userLibrary.favourites || []), ...(userLibrary.favourites || [])])],
+                    playlists: { ...cloudPl, ...(userLibrary.playlists || {}) },
+                    playlistThumbs: { ...(data.userLibrary.playlistThumbs || {}), ...(userLibrary.playlistThumbs || {}) },
+                    downloaded: userLibrary.downloaded || []
+                };
+                localStorage.setItem('userLibrary', JSON.stringify(userLibrary));
+                console.log(`✅ Merged ${cloudPlCount} playlists from Cloudflare Vault!`);
+            }
+        }
+        return true;
+    } catch (e) {
+        console.warn("Vault pull failed:", e);
+        return false;
+    }
+}
+
+
+async function startCloudSync(forceRetryUnstamped = false) {
+    console.log("⚡️ Cloud Sync: Checking Vault & Cloudinary...");
+    try {
+        // Sabse pehle Cloudflare se purane iTunes covers aur playlists uthao
+        await pullFromCloudVault();
+
         const res = await fetch(`https://res.cloudinary.com/${CLOUD_ACC_NAME}/video/list/music.json?cb=${Date.now()}`);
         const data = await res.json();
         const resources = data.resources || [];
-        
-        window.cloudMusicCache = []; 
+
+        window.cloudMusicCache = [];
+        let newStampsCount = 0;
 
         for (let file of resources) {
             let rawName = file.public_id.split('/').pop();
-            
-            // 1. Suffix Cleaner: _shshue wagera saaf karne ke liye
-            let cleanName = rawName.replace(/_[a-z0-9]{6,8}$/i, '') 
-                            .replace(/_/g, ' ')
-                            .replace(/\b(320kbps|bayfub|p0lb2t|mp3|kbps|download)\b/gi, '')
-                            .trim();
+            let cleanName = rawName.replace(/_[a-z0-9]{6,8}$/i, '')
+                .replace(/_/g, ' ')
+                .replace(/\b(320kbps|bayfub|p0lb2t|mp3|kbps|download)\b/gi, '')
+                .trim();
 
-            // 2. 4-Word Deep Scan for Accuracy
-            const meta = await fetchMusicMeta(null, cleanName);
-            
-            const cloudEntry = {
-                name: meta.title || cleanName,
-                artist: meta.artist || "Cloud Drive",
-                img: meta.artwork || defaultImg,
-                url: `https://res.cloudinary.com/${CLOUD_ACC_NAME}/video/upload/v${file.version}/${file.public_id}.${file.format}`,
-                isCloudinary: true
-            };
+            const songUrl = `https://res.cloudinary.com/${CLOUD_ACC_NAME}/video/upload/v${file.version}/${file.public_id}.${file.format}`;
+            const vaultKey = file.public_id;
 
-            // 3. Cache mein dalo (Search Tray ke liye)
-            window.cloudMusicCache.push(cloudEntry);
+            // Check karo kya is gaane ka iTunes stamp pehle se Vault mein saved hai?
+            let meta = itunesMetaVault[vaultKey];
 
-            // 4. THE MAGIC: Playlist mein Inject karo (Auto-Play ke liye)
-            // 'some' check karta hai ki gaana pehle se list mein toh nahi hai (Duplicate handle)
-            if (!playlist.some(p => p.url === cloudEntry.url)) {
-                playlist.push(cloudEntry);
-            }
+            if (!meta || (forceRetryUnstamped && meta.artist === "Cloud Source")) {
+                // Sirf naye gaano ke liye iTunes call hogi (Zero IP Block!)
+                meta = await fetchMusicMeta(null, cleanName);
+
+                if (meta && meta.artist && meta.artist !== "Cloud Source") {
+                    itunesMetaVault[vaultKey] = meta;
+                    localStorage.setItem('itunes_meta_vault_v1', JSON.stringify(itunesMetaVault));
+                    newStampsCount++;
                 }
 
+                // 1.1 sec gap taaki Apple IP block na kare
+                await new Promise(r => setTimeout(r, 1100));
+            }
+
+            const cloudEntry = {
+                name: meta?.title || cleanName,
+                artist: meta?.artist || "Cloud Source",
+                img: meta?.artwork || defaultImg,
+                url: songUrl,
+                isCloudinary: true,
+                cloudId: vaultKey
+            };
+
+            window.cloudMusicCache.push(cloudEntry);
+
+            const existingIdx = playlist.findIndex(p => p.url === songUrl);
+            if (existingIdx === -1) {
+                playlist.push(cloudEntry);
+            } else {
+                // Bina delete kiye unstamped gaane ka naam/cover update kar do
+                playlist[existingIdx].name = cloudEntry.name;
+                playlist[existingIdx].artist = cloudEntry.artist;
+                playlist[existingIdx].img = cloudEntry.img;
+            }
+        }
+
         savePlaylistToDisk();
-        SongMindEngine.tagLibrary(playlist);
-        console.log("✅ Cloud Sync Complete! All songs are now in your Playlist.");
-        
-        // 5. UI Refresh: Taaki "All Songs" list mein gaane turant dikh jayein
-        renderPlaylist(); 
-        if(typeof renderHomeScreen === "function") renderHomeScreen();
+        if (newStampsCount > 0) pushToCloudVault(false);
 
-
+        if (typeof SongMindEngine !== "undefined") SongMindEngine.tagLibrary(playlist);
+        renderPlaylist();
+        if (typeof renderHomeScreen === "function") renderHomeScreen();
+        if (document.getElementById('library-screen')?.style.display === 'block') {
+            renderLibraryContent('playlists');
+        }
+        console.log("✅ Cloud Sync Complete!");
     } catch (e) {
         console.error("❌ Cloud Injection Error:", e);
     }
 }
+
 
 
 
@@ -605,61 +689,72 @@ async function playNextSmart(nextSmartMeta) {
     MASTER METADATA ENGINE (STRICT 4-WORD DEEP SCAN)
    ============================================================ */
 
+/* ============================================================
+    MASTER METADATA ENGINE (INDIA STORE + SMART RETRY SCAN)
+   ============================================================ */
+
 async function fetchMusicMeta(id, query) {
     try {
-        // 1. ADVANCED CLEANER: Cloudinary suffix aur underscores ko saaf karna
+        // 1. ADVANCED CLEANER
         let baseClean = query
-            .replace(/(_[a-z0-9]{5,8})$/i, '') //  Removes Cloudinary _shshue suffix
-            .replace(/_/g, ' ')               // Underscore to Space
-            .replace(/[()\[\]\-:_]/g, ' ')     // Extra symbols hatao
-            .replace(/\b(320kbps|mp3|kbps|download|full|video|song)\b/gi, '') // Junk words hatao
+            .replace(/(_[a-z0-9]{5,8})$/i, '')
+            .replace(/_/g, ' ')
+            .replace(/[()\[\]\-:_]/g, ' ')
+            .replace(/\b(320kbps|128kbps|mp3|kbps|download|full|video|audio|official|song|haryanvi|punjabi|new|latest|2024|2025|2026)\b/gi, '')
+            .replace(/\s+/g, ' ')
             .trim();
 
-        // 2. STRICT 4-WORD EXTRACTION: 
-        // Accuracy ke liye hum strictly pehle 4 words hi bhejenge (VIBE GURU RANDHAWA etc.)
-        let wordsArray = baseClean.split(/\s+/).filter(word => word.length > 0);
-        let cleanQuery = wordsArray.slice(0, 4).join(' '); 
-        
-        //  DEBUG: Console mein dekho kya search ho raha hai
-        console.log("🔍 iTunes Deep Scan Mode:", cleanQuery);
+        let wordsArray = baseClean.split(/\s+/).filter(w => w.length > 0);
 
-        // 3. iTUNES API: High priority search
-        const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(cleanQuery)}&entity=song&limit=1`);
-        const data = await res.json();
-        
-        // Default settings (Agar iTunes par kuch na mile)
+        // 2. DO SMART QUERIES BANAO (Pehle 4 words, fail ho toh pehle 2-3 words)
+        const queriesToTry = [wordsArray.slice(0, 4).join(' ')];
+        if (wordsArray.length > 2) {
+            const shorter = wordsArray.slice(0, 2).join(' ');
+            if (!queriesToTry.includes(shorter)) queriesToTry.push(shorter);
+        }
+
         let songInfo = {
-            title: baseClean, // Kachra saaf karne ke baad wala query name
+            title: baseClean || query,
             artist: "Cloud Source",
             artwork: defaultImg
         };
 
-        if (data.results && data.results.length > 0) {
-            const track = data.results[0];
-            songInfo = {
-                title: track.trackName,
-                artist: track.artistName,
-                // HQ Art: 1000x1000 pixels (Bilkul tere chhote project jaisa)
-                artwork: track.artworkUrl100.replace('100x100bb.jpg', '1000x1000bb.jpg')
-            };
+        // 3. APPLE MUSIC INDIA STORE SEARCH (&country=in)
+        for (const q of queriesToTry) {
+            if (!q) continue;
+            console.log("🔍 Apple Music India Scan:", q);
+
+            const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&country=in&entity=song&limit=3`);
+            const data = await res.json();
+
+            if (data.results && data.results.length > 0) {
+                // Best match chuno jiska trackName query se match kare
+                const firstWord = wordsArray[0]?.toLowerCase() || '';
+                const track = data.results.find(t => t.trackName.toLowerCase().includes(firstWord)) || data.results[0];
+
+                songInfo = {
+                    title: track.trackName,
+                    artist: track.artistName,
+                    artwork: track.artworkUrl100.replace('100x100bb.jpg', '1000x1000bb.jpg')
+                };
+                break; // Match milte hi loop rok do
+            }
         }
 
         // 4. SMART ACTION: Play vs Sync
         if (id) {
-            // Agar ID hai (Drive/Picker), toh turant bajao
             loadAndPlayDriveSong(id, songInfo);
         } else {
-            // Agar ID nahi hai (Sync/Results), toh metadata return karo
             return songInfo;
         }
 
     } catch (error) {
         console.error("Master Meta Error:", error);
-        // Error fallback
-        if (id) loadAndPlayDriveSong(id, {title: query, artist: "Cloud Source", artwork: defaultImg});
+        if (id) loadAndPlayDriveSong(id, { title: query, artist: "Cloud Source", artwork: defaultImg });
         return { title: query, artist: "Cloud Source", artwork: defaultImg };
     }
 }
+
 
 
 
@@ -739,7 +834,13 @@ let userLibrary = JSON.parse(localStorage.getItem('userLibrary')) || {
     playlistThumbs: {},
     downloaded: []   // ✅ STEP 1 added
 };
-function saveLibraryToDisk() { localStorage.setItem('userLibrary', JSON.stringify(userLibrary)); }
+function saveLibraryToDisk() {
+    localStorage.setItem('userLibrary', JSON.stringify(userLibrary));
+    if (typeof pushToCloudVault === 'function') {
+        pushToCloudVault(true);
+    }
+}
+
 
 let currentIndex = 0;
 let startY = 0;
@@ -1169,8 +1270,14 @@ function getSongKey(song) {
 
 function resolveSongIndex(entry) {
     if (typeof entry === 'number') return entry;
-    return playlist.findIndex(s => s && getSongKey(s) === entry);
+    let idx = playlist.findIndex(s => s && getSongKey(s) === entry);
+    if (idx === -1 && typeof entry === 'string' && entry.includes('/')) {
+        const tail = entry.split('/').pop();
+        idx = playlist.findIndex(s => s && s.url && s.url.endsWith(tail));
+    }
+    return idx;
 }
+
 
 function hasSongInList(list, songIndex) {
     if (!Array.isArray(list)) return false;
@@ -1356,12 +1463,15 @@ function openPlaylistDetail(playlistName) {
                 <p style="color: rgba(255,255,255,0.72); margin-top: 4px; font-size: 14px; font-weight: 500;">Playlist • ${validIndices.length} songs</p>
             </div>
 
-            <div style="display: flex; align-items: center; justify-content: center; gap: 16px; width: 100%; margin-top: 20px;">
+                      <div style="display: flex; align-items: center; justify-content: center; gap: 14px; width: 100%; margin-top: 20px;">
                 <button onclick="playPlaylistOrder('${safeName}', true)" style="width: 48px; height: 48px; border-radius: 50%; border: none; background: rgba(255,255,255,0.16); backdrop-filter: blur(15px); -webkit-backdrop-filter: blur(15px); color: white; font-size: 17px; display: flex; align-items: center; justify-content: center; cursor: pointer;">
                     <i class="fas fa-random"></i>
                 </button>
-                <button onclick="playPlaylistOrder('${safeName}', false)" style="flex: 1; max-width: 190px; height: 48px; border-radius: 24px; border: none; background: #ffffff; color: #000000; font-size: 16px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; box-shadow: 0 8px 20px rgba(0,0,0,0.25);">
+                <button onclick="playPlaylistOrder('${safeName}', false)" style="flex: 1; max-width: 185px; height: 48px; border-radius: 24px; border: none; background: #ffffff; color: #000000; font-size: 16px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 8px; cursor: pointer; box-shadow: 0 8px 20px rgba(0,0,0,0.25);">
                     <i class="fas fa-play" style="font-size: 14px;"></i> Play
+                </button>
+                <button id="pl-download-all-btn" onclick="downloadFullPlaylist('${safeName}')" style="width: 48px; height: 48px; border-radius: 50%; border: none; background: rgba(255,255,255,0.16); backdrop-filter: blur(15px); -webkit-backdrop-filter: blur(15px); color: ${validIndices.length > 0 && validIndices.every(i => (userLibrary.downloaded || []).includes(i)) ? '#30d158' : 'white'}; font-size: 17px; display: flex; align-items: center; justify-content: center; cursor: pointer;">
+                    <i class="fas ${validIndices.length > 0 && validIndices.every(i => (userLibrary.downloaded || []).includes(i)) ? 'fa-check' : 'fa-arrow-down'}"></i>
                 </button>
             </div>
         </div>
@@ -1495,14 +1605,117 @@ function playPlaylistOrder(playlistName, shuffle = false) {
     const validIndices = entries.map(e => resolveSongIndex(e)).filter(idx => idx !== -1 && playlist[idx]);
     if (validIndices.length === 0) return;
 
-    const chosenIdx = shuffle 
-        ? validIndices[Math.floor(Math.random() * validIndices.length)] 
+    activeLockedPlaylist = playlistName;
+    localStorage.setItem('active_locked_playlist', playlistName);
+    isPlaylistShuffled = !!shuffle;
+
+    // Playlist mode auto-activate karo taaki agle saare gaane isi playlist se aayein
+    playerQueueMode = 'playlist';
+    localStorage.setItem('player_queue_mode', 'playlist');
+    if (typeof updatePlayerModeButtonUI === 'function' && typeof findPlayerModeButton === 'function') {
+        updatePlayerModeButtonUI(findPlayerModeButton());
+    }
+
+    const chosenIdx = shuffle
+        ? validIndices[Math.floor(Math.random() * validIndices.length)]
         : validIndices[0];
+
+    currentIndex = chosenIdx;
+    resetPlaylistCycle(true);
 
     loadSong(chosenIdx);
     if (audio) audio.play();
     updatePlayIcons(true);
+    if (shuffle && typeof showTempMessage === 'function') {
+        showTempMessage(` Shuffling ${playlistName} (${validIndices.length} songs)`);
+    }
 }
+
+let isPlaylistDownloading = false;
+
+async function downloadFullPlaylist(playlistName) {
+    if (isPlaylistDownloading) {
+        showTempMessage(" Download already in progress...");
+        return;
+    }
+
+    const entries = userLibrary.playlists[playlistName] || [];
+    const validIndices = entries.map(e => resolveSongIndex(e)).filter(idx => idx !== -1 && playlist[idx]);
+    if (validIndices.length === 0) {
+        showTempMessage("Playlist is empty!");
+        return;
+    }
+
+    if (!userLibrary.downloaded) userLibrary.downloaded = [];
+
+    const toDownload = validIndices.filter(idx => !userLibrary.downloaded.includes(idx));
+    if (toDownload.length === 0) {
+        showTempMessage(" All songs already downloaded!");
+        return;
+    }
+
+    isPlaylistDownloading = true;
+    const btn = document.getElementById('pl-download-all-btn');
+    if (btn) btn.innerHTML = `<i class="fas fa-spinner fa-spin"></i>`;
+
+    const cache = await caches.open('apple-music-v2');
+    let completed = 0;
+
+    for (const idx of toDownload) {
+        const song = playlist[idx];
+        if (!song) continue;
+
+        try {
+            let finalURL;
+            const fetchOptions = { method: 'GET', mode: 'cors', cache: 'no-cache' };
+
+            if (song.isDrive && song.driveId) {
+                if (!accessToken) continue;
+                finalURL = `https://www.googleapis.com/drive/v3/files/${song.driveId}?alt=media`;
+                fetchOptions.headers = { 'Authorization': `Bearer ${accessToken}` };
+            } else if (song.url.startsWith("http") || song.url.startsWith("music/")) {
+                finalURL = song.url;
+            } else {
+                let b64 = song.url.trim();
+                while (b64.length % 4 !== 0) b64 += '=';
+                finalURL = atob(b64);
+            }
+
+            showTempMessage(` Downloading (${completed + 1}/${toDownload.length}): ${song.name}`);
+
+            const res = await fetch(finalURL, fetchOptions);
+            if (!res.ok) continue;
+
+            const blob = await res.blob();
+            await cache.put(finalURL, new Response(blob, {
+                headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': blob.size.toString() }
+            }));
+            if (typeof fetchAndSaveLyricsOffline === 'function') {
+                await fetchAndSaveLyricsOffline(song.artist, song.name);
+            }
+
+            if (!userLibrary.downloaded.includes(idx)) {
+                userLibrary.downloaded.push(idx);
+            }
+            completed++;
+        } catch (err) {
+            console.warn("Skipped song download:", song.name, err);
+        }
+    }
+
+    saveLibraryToDisk();
+    renderPlaylist();
+    isPlaylistDownloading = false;
+
+    if (btn) {
+        const allDone = validIndices.every(i => userLibrary.downloaded.includes(i));
+        btn.style.color = allDone ? '#30d158' : 'white';
+        btn.innerHTML = `<i class="fas ${allDone ? 'fa-check' : 'fa-arrow-down'}"></i>`;
+    }
+
+    showTempMessage(` Downloaded ${completed} of ${toDownload.length} songs!`);
+}
+
 
 function updatePlayingUI() {
     document.querySelectorAll('.song-item h4').forEach(h4 => h4.style.color = 'white');
@@ -1652,17 +1865,38 @@ function confirmCreatePlaylist() {
 }
 
 
-function deletePlaylist(playlistName) {
+async function deletePlaylist(playlistName) {
     if (confirm(`Are you sure you want to delete "${playlistName}"?`)) {
         delete userLibrary.playlists[playlistName];
         if (userLibrary.playlistThumbs && userLibrary.playlistThumbs[playlistName]) {
             delete userLibrary.playlistThumbs[playlistName];
         }
-        saveLibraryToDisk();
-        if(typeof renderHomeScreen === "function") renderHomeScreen();
+
+        // 1. Phone ke localStorage mein save karo
+        localStorage.setItem('userLibrary', JSON.stringify(userLibrary));
+
+        // 2. Seedha Cloudflare KV ko force-overwrite karo (Merge nahi, Replace!)
+        clearTimeout(vaultSyncTimer);
+        try {
+            await fetch(VAULT_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    userLibrary: userLibrary,
+                    metaCache: itunesMetaVault,
+                    forceOverwrite: true
+                })
+            });
+            showTempMessage(` "${playlistName}" permanently deleted!`);
+        } catch (e) {
+            console.warn("Cloud delete sync failed:", e);
+        }
+
+        if (typeof renderHomeScreen === "function") renderHomeScreen();
         backToLibraryPlaylists();
     }
 }
+
 
 
 
@@ -2122,9 +2356,14 @@ async function handleDownload() {
         }));
 
         // Library update
+                // Library update
         if (!userLibrary.downloaded.includes(activeIndex)) {
             userLibrary.downloaded.push(activeIndex);
             saveLibraryToDisk();
+        }
+
+        if (typeof fetchAndSaveLyricsOffline === 'function') {
+            await fetchAndSaveLyricsOffline(song.artist, song.name);
         }
 
         showTempMessage(" Saved Offline: " + song.name);
@@ -3049,37 +3288,83 @@ async function updateMediaSession(s) {
 
 let currentLyrics = []; // Ye lyrics ka data yaad rakhega
 
+let offlineLyricsVault = JSON.parse(localStorage.getItem('offline_lyrics_vault_v1') || '{}');
+
+function getLyricsCacheKey(artist, title) {
+    return `${(title || '').toLowerCase().trim()}__${(artist || '').toLowerCase().trim()}`;
+}
+
+async function fetchAndSaveLyricsOffline(artist, title) {
+    const key = getLyricsCacheKey(artist, title);
+    if (offlineLyricsVault[key]) return offlineLyricsVault[key];
+
+    try {
+        const cleanArtist = (artist || '').split(',')[0].split('&')[0].trim();
+        const cleanTitle = (title || '').split('(')[0].split('-')[0].trim();
+        const res = await fetch(`https://lrclib.net/api/search?artist_name=${encodeURIComponent(cleanArtist)}&track_name=${encodeURIComponent(cleanTitle)}`);
+        const data = await res.json();
+
+        if (Array.isArray(data) && data.length > 0) {
+            const track = data.find(t => t.syncedLyrics) || data[0];
+            const savedData = {
+                syncedLyrics: track.syncedLyrics || null,
+                plainLyrics: track.plainLyrics || null
+            };
+            if (savedData.syncedLyrics || savedData.plainLyrics) {
+                offlineLyricsVault[key] = savedData;
+                localStorage.setItem('offline_lyrics_vault_v1', JSON.stringify(offlineLyricsVault));
+                return savedData;
+            }
+        }
+    } catch (e) {}
+    return null;
+}
+
 async function fetchSyncedLyrics(artist, title) {
     const scroller = document.getElementById('lyrics-scroller');
     if (!scroller) return;
-    
+
+    const key = getLyricsCacheKey(artist, title);
+
+    // 1. Pehle Offline Vault check karo (Bina internet ke turant chalega!)
+    if (offlineLyricsVault[key]) {
+        const cached = offlineLyricsVault[key];
+        if (cached.syncedLyrics) {
+            parseLRC(cached.syncedLyrics);
+            return;
+        } else if (cached.plainLyrics) {
+            scroller.innerHTML = cached.plainLyrics
+                .split('\n')
+                .filter(l => l.trim())
+                .map(l => `<p class="lyric-line active">${l}</p>`)
+                .join('');
+            return;
+        }
+    }
+
     scroller.innerHTML = '<p class="lyric-line active"> Searching...</p>';
-    
+
     try {
-        // Naam saaf karna zaroori hai (e.g. "Song Name (Official Video)" se sirf "Song Name")
-        const cleanArtist = artist.split(',')[0].split('&')[0].trim();
-        const cleanTitle = title.split('(')[0].split('-')[0].trim();
-        
-        const res = await fetch(`https://lrclib.net/api/search?artist_name=${encodeURIComponent(cleanArtist)}&track_name=${encodeURIComponent(cleanTitle)}`);
-        const data = await res.json();
-        
-        if (data && data.length > 0) {
-            // Best match dhoondna (syncedLyrics priority hai)
-            const track = data.find(t => t.syncedLyrics) || data[0];
-            
-            if (track.syncedLyrics) {
-                parseLRC(track.syncedLyrics);
-            } else {
-                scroller.innerHTML = '<p class="lyric-line">Synced lyrics not available </p>';
+        const fetched = await fetchAndSaveLyricsOffline(artist, title);
+        if (fetched) {
+            if (fetched.syncedLyrics) {
+                parseLRC(fetched.syncedLyrics);
+            } else if (fetched.plainLyrics) {
+                scroller.innerHTML = fetched.plainLyrics
+                    .split('\n')
+                    .filter(l => l.trim())
+                    .map(l => `<p class="lyric-line active">${l}</p>`)
+                    .join('');
             }
         } else {
             scroller.innerHTML = '<p class="lyric-line">Lyrics not found </p>';
         }
     } catch (err) {
         console.error("Lyrics Error:", err);
-        scroller.innerHTML = '<p class="lyric-line">Connection Error</p>';
+        scroller.innerHTML = '<p class="lyric-line">Offline • Lyrics not saved</p>';
     }
 }
+
 
 function parseLRC(lrcContent) {
     currentLyrics = [];
@@ -3507,19 +3792,22 @@ const SongMindEngine = (() => {
   };
 })();
 
-/* =================  PLAYER MODE POPUP (STRAIGHT / PLAYLIST) ================= */
+/* =================  PLAYER MODE POPUP (STRAIGHT / TRUE NO-REPEAT SHUFFLE) ================= */
 let playerQueueMode = localStorage.getItem('player_queue_mode') || 'straight';
 let activeLockedPlaylist = localStorage.getItem('active_locked_playlist') || null;
 let playlistPlayedTracker = new Set();
+let playlistShuffleHistory = [];
+let isPlaylistShuffled = false;
 
 function resetPlaylistCycle(keepCurrent = true) {
     playlistPlayedTracker.clear();
+    playlistShuffleHistory = [];
     if (keepCurrent && typeof currentIndex === 'number') {
         playlistPlayedTracker.add(currentIndex);
+        playlistShuffleHistory.push(currentIndex);
     }
 }
 
-// Playlist ke andar se gaana chalane par us playlist ko auto-lock karo aur cycle reset karo
 document.addEventListener('click', (e) => {
     const insidePlaylist = e.target.closest('#playlist-internal-songs') || e.target.closest('.playlist-detail-header');
     if (insidePlaylist) {
@@ -3527,6 +3815,9 @@ document.addEventListener('click', (e) => {
         if (titleEl && titleEl.innerText.trim()) {
             activeLockedPlaylist = titleEl.innerText.trim();
             localStorage.setItem('active_locked_playlist', activeLockedPlaylist);
+            if (!e.target.closest('[onclick*="true"]')) {
+                isPlaylistShuffled = false;
+            }
             setTimeout(() => resetPlaylistCycle(true), 50);
         }
     }
@@ -3535,7 +3826,6 @@ document.addEventListener('click', (e) => {
 function getActivePlaylistIndices() {
     if (typeof userLibrary === 'undefined' || !userLibrary.playlists) return [];
 
-    // 1. Pehle check karo ki locked playlist mein current song hai ya nahi
     if (activeLockedPlaylist && userLibrary.playlists[activeLockedPlaylist]) {
         const list = userLibrary.playlists[activeLockedPlaylist]
             .map(entry => resolveSongIndex(entry))
@@ -3543,7 +3833,6 @@ function getActivePlaylistIndices() {
         if (list.includes(currentIndex)) return list;
     }
 
-    // 2. Warna woh playlist dhoondho jisme current song actually hai
     for (const plName of Object.keys(userLibrary.playlists)) {
         const list = userLibrary.playlists[plName]
             .map(entry => resolveSongIndex(entry))
@@ -3562,48 +3851,51 @@ function getActivePlaylistIndices() {
 }
 
 window.nextSong = function() {
-        if (playerQueueMode === 'smart' && playlist.length > 0) {
+    if (playerQueueMode === 'smart' && playlist.length > 0) {
         currentIndex = SongMindEngine.getNextSmartIndex(currentIndex, playlist);
         loadSong(currentIndex);
         if (audio) audio.play();
         if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
         return;
     }
+
     if (playerQueueMode === 'playlist') {
         const plIndices = getActivePlaylistIndices();
         if (plIndices.length > 0) {
-            // Current song ko played mark karo
             playlistPlayedTracker.add(currentIndex);
 
-            // Check karo kya is playlist ke saare gaane (25..30..01..24) baj chuke hain?
-            const unplayedExists = plIndices.some(idx => !playlistPlayedTracker.has(idx));
+            const unplayedPool = plIndices.filter(idx => !playlistPlayedTracker.has(idx));
 
-            if (!unplayedExists) {
-                // Saare gaane complete! Ab automatically Straight mode par wapas aa jao
+            if (unplayedPool.length === 0) {
                 playerQueueMode = 'straight';
+                isPlaylistShuffled = false;
                 localStorage.setItem('player_queue_mode', 'straight');
                 playlistPlayedTracker.clear();
+                playlistShuffleHistory = [];
                 updatePlayerModeButtonUI(findPlayerModeButton());
                 if (typeof showTempMessage === 'function') {
                     showTempMessage(` Playlist finished • Switched to Straight`);
                 }
-                // Neeche Straight mode ke code se normal agla gaana chalega
             } else {
-                // Wrap-around: 25 -> 26 -> ... -> 30 -> 01 -> 02 -> ... -> 24
-                const pos = plIndices.indexOf(currentIndex);
                 let nextIdx = -1;
 
-                for (let step = 1; step <= plIndices.length; step++) {
-                    const candidate = plIndices[(pos + step) % plIndices.length];
-                    if (!playlistPlayedTracker.has(candidate)) {
-                        nextIdx = candidate;
-                        break;
+                if (isPlaylistShuffled) {
+                    nextIdx = unplayedPool[Math.floor(Math.random() * unplayedPool.length)];
+                } else {
+                    const pos = plIndices.indexOf(currentIndex);
+                    for (let step = 1; step <= plIndices.length; step++) {
+                        const candidate = plIndices[(pos + step) % plIndices.length];
+                        if (!playlistPlayedTracker.has(candidate)) {
+                            nextIdx = candidate;
+                            break;
+                        }
                     }
                 }
 
                 if (nextIdx !== -1) {
                     currentIndex = nextIdx;
                     playlistPlayedTracker.add(currentIndex);
+                    playlistShuffleHistory.push(currentIndex);
                     loadSong(currentIndex);
                     if (audio) audio.play();
                     if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
@@ -3613,7 +3905,6 @@ window.nextSong = function() {
         }
     }
 
-    // Straight Mode (Normal Library Sequence)
     if (playlist.length > 0) {
         currentIndex = (currentIndex + 1) % playlist.length;
         loadSong(currentIndex);
@@ -3621,6 +3912,37 @@ window.nextSong = function() {
         if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
     }
 };
+
+window.prevSong = function() {
+    if (playerQueueMode === 'playlist') {
+        const plIndices = getActivePlaylistIndices();
+        if (plIndices.length > 0) {
+            if (isPlaylistShuffled && playlistShuffleHistory.length > 1) {
+                playlistShuffleHistory.pop();
+                currentIndex = playlistShuffleHistory[playlistShuffleHistory.length - 1];
+                loadSong(currentIndex);
+                if (audio) audio.play();
+                if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
+                return;
+            }
+            const pos = plIndices.indexOf(currentIndex);
+            const prevPos = (pos <= 0) ? plIndices.length - 1 : pos - 1;
+            currentIndex = plIndices[prevPos];
+            playlistPlayedTracker.add(currentIndex);
+            loadSong(currentIndex);
+            if (audio) audio.play();
+            if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
+            return;
+        }
+    }
+    if (playlist.length > 0) {
+        currentIndex = (currentIndex - 1 + playlist.length) % playlist.length;
+        loadSong(currentIndex);
+        if (audio) audio.play();
+        if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
+    }
+};
+
 
 window.prevSong = function() {
     if (playerQueueMode === 'playlist') {
