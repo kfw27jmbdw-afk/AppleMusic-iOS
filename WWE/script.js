@@ -978,14 +978,86 @@ function fadeOutAudio(durationMs = 180) {
 }
 
 
+function openOfflineAudioDB() {
+    return new Promise((resolve, reject) => {
+        const req = indexedDB.open('AppleMusicOfflineAudioDB', 1);
+        req.onupgradeneeded = () => {
+            if (!req.result.objectStoreNames.contains('tracks')) {
+                req.result.createObjectStore('tracks');
+            }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function saveOfflineTrackBlob(url, blob) {
+    try {
+        const db = await openOfflineAudioDB();
+        await new Promise((resolve, reject) => {
+            const tx = db.transaction('tracks', 'readwrite');
+            tx.objectStore('tracks').put(blob, url);
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+        });
+    } catch (e) {
+        console.warn("IndexedDB save skipped:", e);
+    }
+    try {
+        if ('caches' in window) {
+            const cache = await caches.open('apple-music-v2');
+            await cache.put(url, new Response(blob, {
+                headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': blob.size.toString() }
+            }));
+        }
+    } catch (e) {}
+}
+
+async function resolveOfflineAudioSrc(finalURL) {
+    // 1. Pehle IndexedDB check karo (Installed IPA + Safari dono mein 100% offline chalta hai)
+    try {
+        const db = await openOfflineAudioDB();
+        const blob = await new Promise((resolve) => {
+            const tx = db.transaction('tracks', 'readonly');
+            const req = tx.objectStore('tracks').get(finalURL);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+        });
+        if (blob && blob.size > 0) {
+            console.log(" Playing from Offline IndexedDB Blob!");
+            return URL.createObjectURL(blob);
+        }
+    } catch (e) {}
+
+    // 2. Fallback: Cache API check karo
+    try {
+        if ('caches' in window) {
+            const cache = await caches.open('apple-music-v2');
+            const cachedRes = await cache.match(finalURL) || await cache.match(finalURL, { ignoreSearch: true });
+            if (cachedRes) {
+                const blob = await cachedRes.blob();
+                if (blob && blob.size > 0) {
+                    return URL.createObjectURL(blob);
+                }
+            }
+        }
+    } catch (e) {}
+
+    return finalURL;
+}
+
+
 async function loadSong(index) {
     currentIndex = index;
     const s = playlist[index];
     if(!s || !audio) return;
-SongMindEngine.ensureTag(s);
+    SongMindEngine.ensureTag(s);
 
-    // --- FAST SWITCH: Purana audio turant khatam ---
+    // --- FAST SWITCH: Purana audio aur purana blob URL turant khatam ---
     audio.pause();
+    if (audio.src && audio.src.startsWith('blob:')) {
+        URL.revokeObjectURL(audio.src);
+    }
     audio.src = ""; 
     updatePlayIcons(false);
 
@@ -1063,7 +1135,7 @@ SongMindEngine.ensureTag(s);
             return;
         }
 
-        // --- NORMAL WEB SONGS (Dropbox/Base64) ---
+        // --- NORMAL WEB SONGS (Cloudinary/Dropbox/Base64 + Offline Cache Blob) ---
         let decodedURL;
         if (s.url.startsWith("http") || s.url.startsWith("music/")) {
             decodedURL = s.url;
@@ -1073,11 +1145,11 @@ SongMindEngine.ensureTag(s);
             decodedURL = atob(base64String);
         }
 
-        audio.src = decodedURL;
+        audio.src = await resolveOfflineAudioSrc(decodedURL);
         audio.load();
         audio.play().then(() => updatePlayIcons(true)).catch(() => updatePlayIcons(false));
         
-        // Dropbox ke liye normal next song sequence
+        // Normal next song sequence
         audio.onended = () => nextSong();
 
     } catch (e) {
@@ -1686,9 +1758,8 @@ async function downloadFullPlaylist(playlistName) {
             const res = await fetch(finalURL, fetchOptions);
             if (!res.ok) continue;
 
-            const blob = await res.blob();
-            await cache.put(finalURL, new Response(blob, {
-                headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': blob.size.toString() }
+                        const blob = await res.blob();
+            await saveOfflineTrackBlob(finalURL, blob);
             }));
             if (typeof fetchAndSaveLyricsOffline === 'function') {
                 await fetchAndSaveLyricsOffline(song.artist, song.name);
