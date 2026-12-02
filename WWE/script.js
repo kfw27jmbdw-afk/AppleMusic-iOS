@@ -1760,7 +1760,6 @@ async function downloadFullPlaylist(playlistName) {
 
                         const blob = await res.blob();
             await saveOfflineTrackBlob(finalURL, blob);
-            }));
             if (typeof fetchAndSaveLyricsOffline === 'function') {
                 await fetchAndSaveLyricsOffline(song.artist, song.name);
             }
