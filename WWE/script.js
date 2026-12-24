@@ -1,3 +1,22 @@
+// Native AVFoundation AudioBridge (sirf IPA app mein kaam karega)
+const NativeAudio = window.Capacitor?.Plugins?.AudioBridge;
+
+function playWithNativeMix(url, crossfade = 4.0, startAt = 3.0) {
+  if (NativeAudio) {
+    NativeAudio.playMix({ url, crossfade, startAt });
+    return true;
+  }
+  return false;
+}
+
+function pauseNativeAudio() {
+  if (NativeAudio) NativeAudio.pause();
+}
+
+function resumeNativeAudio() {
+  if (NativeAudio) NativeAudio.resume();
+}
+
 // ==========================================
 // ==========================================
 // ==========================================
