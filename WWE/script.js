@@ -7654,3 +7654,4 @@ function syncStateToArtistIframe() {
     }, '*');
 }
 setInterval(syncStateToArtistIframe, 1000);
+
