@@ -1735,16 +1735,29 @@ SongMindEngine.ensureTag(s);
 }
 
 /* =================  TOGGLE PLAY/PAUSE ================= */
-function togglePlay() { 
-    if(!audio) return;
-    if(audio.paused) { 
-        audio.play(); 
-        updatePlayIcons(true); 
-    } else { 
-        audio.pause(); 
-        updatePlayIcons(false); 
-    } 
+function togglePlay() {
+    if (NativeAudio) {
+        const pBtn = document.getElementById('play-btn');
+        const isCurrentlyPlaying = pBtn && pBtn.classList.contains('fa-pause');
+        if (isCurrentlyPlaying) {
+            pauseNativeAudio();
+            updatePlayIcons(false);
+        } else {
+            resumeNativeAudio();
+            updatePlayIcons(true);
+        }
+        return;
+    }
+    if (!audio) return;
+    if (audio.paused) {
+        audio.play();
+        updatePlayIcons(true);
+    } else {
+        audio.pause();
+        updatePlayIcons(false);
+    }
 }
+
 
 
 
@@ -2995,11 +3008,16 @@ function playTemporaryOutsideSong(s) {
         // Set the + button state (white '+' since it's NOT in library yet)
     if (typeof updatePlayerPlusButton === 'function') updatePlayerPlusButton(s);
 
-    audio.src = s.url;
-    audio.load();
-    audio.play()
-        .then(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(true); })
-        .catch(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(false); });
+        if (playWithNativeMix(s.url, 4.0, 3.0)) {
+        if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
+    } else {
+        audio.src = s.url;
+        audio.load();
+        audio.play()
+            .then(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(true); })
+            .catch(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(false); });
+    }
+
 
     //  Turant naye gaane ke liye Smart Queue refresh start karo!
     if (typeof playerQueueMode !== 'undefined' && playerQueueMode === 'smart') {
