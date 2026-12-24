@@ -35,6 +35,174 @@ jobs:
       - name: Sync Capacitor
         run: npx cap sync ios
 
+      - name: Enable Background Audio in Info.plist
+        run: |
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$PLIST" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
+
+      - name: Inject Native AVFoundation AudioBridge
+        run: |
+          cat << 'EOF' > ios/App/App/AudioBridge.swift
+          import Foundation
+          import AVFoundation
+          import Capacitor
+
+          @objc(AudioBridgePlugin)
+          public class AudioBridgePlugin: CAPPlugin, CAPBridgedPlugin {
+              public let identifier = "AudioBridgePlugin"
+              public let jsName = "AudioBridge"
+              public let pluginMethods: [CAPPluginMethod] = [
+                  CAPPluginMethod(name: "playMix", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "pause", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "resume", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise)
+              ]
+
+              private var deckA: AVPlayer?
+              private var deckB: AVPlayer?
+              private var isDeckAActive = true
+              private var fadeTimer: Timer?
+
+              public override func load() {
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .default, options: [])
+                      try session.setActive(true)
+                  } catch {
+                      print("AVAudioSession error:", error)
+                  }
+              }
+
+              @objc func playMix(_ call: CAPPluginCall) {
+                  guard let urlStr = call.getString("url"),
+                        let url = URL(string: urlStr) else {
+                      call.reject("Missing URL")
+                      return
+                  }
+                  let fadeDuration = call.getDouble("crossfade") ?? 4.0
+                  let startAt = call.getDouble("startAt") ?? 0.0
+
+                  DispatchQueue.main.async {
+                      self.fadeTimer?.invalidate()
+
+                      let oldPlayer = self.isDeckAActive ? self.deckA : self.deckB
+                      let newPlayer = AVPlayer(url: url)
+                      newPlayer.volume = 0.0
+
+                      if startAt > 0 {
+                          let cmTime = CMTime(seconds: startAt, preferredTimescale: 1000)
+                          newPlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                      }
+
+                      if self.isDeckAActive {
+                          self.deckB = newPlayer
+                      } else {
+                          self.deckA = newPlayer
+                      }
+                      self.isDeckAActive.toggle()
+                      newPlayer.play()
+
+                      let steps = max(1, Int(fadeDuration * 20))
+                      let interval = fadeDuration / Double(steps)
+                      var currentStep = 0
+                      let oldStartVol = oldPlayer?.volume ?? 0.0
+
+                      self.fadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+                          currentStep += 1
+                          let progress = min(1.0, Double(currentStep) / Double(steps))
+
+                          if let old = oldPlayer {
+                              let outProgress = min(1.0, progress / 0.45)
+                              old.volume = Float(Double(oldStartVol) * pow(1.0 - outProgress, 1.8))
+                              if outProgress >= 1.0 {
+                                  old.pause()
+                              }
+                          }
+
+                          newPlayer.volume = Float(progress)
+
+                          if progress >= 1.0 {
+                              timer.invalidate()
+                              self?.fadeTimer = nil
+                              oldPlayer?.pause()
+                              if self?.isDeckAActive == true {
+                                  self?.deckB = nil
+                              } else {
+                                  self?.deckA = nil
+                              }
+                          }
+                      }
+                      call.resolve(["status": "mixing"])
+                  }
+              }
+
+              @objc func pause(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      (self.isDeckAActive ? self.deckA : self.deckB)?.pause()
+                      call.resolve()
+                  }
+              }
+
+              @objc func resume(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      (self.isDeckAActive ? self.deckA : self.deckB)?.play()
+                      call.resolve()
+                  }
+              }
+
+              @objc func stop(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      self.fadeTimer?.invalidate()
+                      self.deckA?.pause(); self.deckA = nil
+                      self.deckB?.pause(); self.deckB = nil
+                      call.resolve()
+                  }
+              }
+          }
+          EOF
+
+      - name: Register AudioBridgePlugin in Xcode project
+        run: |
+          python3 - << 'PY'
+          import uuid, re
+
+          pbx_path = "ios/App/App.xcodeproj/project.pbxproj"
+          with open(pbx_path, "r") as f:
+              data = f.read()
+
+          if "AudioBridge.swift" in data:
+              print("Already registered")
+              raise SystemExit(0)
+
+          file_ref_id = uuid.uuid4().hex[:24].upper()
+          build_file_id = uuid.uuid4().hex[:24].upper()
+
+          build_file = f'\t\t{build_file_id} /* AudioBridge.swift in Sources */ = {{isa = PBXBuildFile; fileRef = {file_ref_id} /* AudioBridge.swift */; }};\n'
+          data = data.replace("/* Begin PBXBuildFile section */\n", "/* Begin PBXBuildFile section */\n" + build_file, 1)
+
+          file_ref = f'\t\t{file_ref_id} /* AudioBridge.swift */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioBridge.swift; sourceTree = "<group>"; }};\n'
+          data = data.replace("/* Begin PBXFileReference section */\n", "/* Begin PBXFileReference section */\n" + file_ref, 1)
+
+          data = re.sub(
+              r'(\w+ /\* AppDelegate\.swift \*/,)',
+              rf'\1\n\t\t\t\t{file_ref_id} /* AudioBridge.swift */,',
+              data,
+              count=1
+          )
+          data = re.sub(
+              r'(\w+ /\* AppDelegate\.swift in Sources \*/,)',
+              rf'\1\n\t\t\t\t{build_file_id} /* AudioBridge.swift in Sources */,',
+              data,
+              count=1
+          )
+
+          with open(pbx_path, "w") as f:
+              f.write(data)
+          print("AudioBridge.swift registered in project.pbxproj")
+          PY
+
       - name: Verify Xcode workspace
         run: |
           ls -la ios/App/
