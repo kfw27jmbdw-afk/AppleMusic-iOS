@@ -364,153 +364,669 @@ async function startCloudSync(forceRetryUnstamped = false) {
 
 
 
-async function handleHybridSearch() {
-    const rawQuery = document.getElementById('app-search-input').value.trim();
-    const tray = document.getElementById('global-search-results');
-    
-    if (!rawQuery || rawQuery.length < 1) {
-        tray.style.display = 'none';
-        const subNavs = document.querySelectorAll('.library-sub-nav');
-        subNavs.forEach(nav => nav.style.setProperty('display', 'flex', 'important'));
+// IMPORTANT: App load par sync start karo (Sirf ek baar rehna chahiye)
+window.addEventListener('load', startCloudSync);
+
+/* ===  RECENT SEARCHED SONGS HISTORY (MAX 15 + CLOUDFLARE SYNC) === */
+let recentSearchedSongs = JSON.parse(localStorage.getItem('am_recent_searched_songs_v1') || '[]');
+
+function addSongToSearchHistory(songObj) {
+    if (!songObj || !songObj.name) return;
+    const entry = {
+        name: songObj.name,
+        artist: songObj.artist || 'Unknown',
+        url: songObj.url || '',
+        img: songObj.img || defaultImg,
+        isHybrid: !!songObj.isHybrid,
+        isCloudinary: !!songObj.isCloudinary,
+        isDrive: !!songObj.isDrive,
+        driveId: songObj.driveId || '',
+        saavnId: songObj.saavnId || ''
+    };
+
+    // Duplicate hatao (same url ya same name+artist)
+    recentSearchedSongs = recentSearchedSongs.filter(item =>
+        (entry.url && item.url) ? item.url !== entry.url : item.name.toLowerCase() !== entry.name.toLowerCase()
+    );
+
+    // Sabse upar dalo aur max 15 rakho (16th aate hi 1st/oldest out)
+    recentSearchedSongs.unshift(entry);
+    if (recentSearchedSongs.length > 15) recentSearchedSongs = recentSearchedSongs.slice(0, 15);
+
+    localStorage.setItem('am_recent_searched_songs_v1', JSON.stringify(recentSearchedSongs));
+
+    // Cloudflare KV Vault mein bhi background save karo
+    fetch(VAULT_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ searchHistory: recentSearchedSongs })
+    }).catch(() => {});
+}
+
+// App load par Cloudflare KV se searchHistory bhi sync kar lo
+fetch(`${VAULT_URL}?t=${Date.now()}`)
+    .then(r => r.ok ? r.json() : null)
+    .then(d => {
+        if (d && Array.isArray(d.searchHistory) && d.searchHistory.length > 0) {
+            recentSearchedSongs = d.searchHistory.slice(0, 15);
+            localStorage.setItem('am_recent_searched_songs_v1', JSON.stringify(recentSearchedSongs));
+        }
+    }).catch(() => {});
+
+function renderRecentSearchHistoryTray(tray) {
+    if (!tray) return;
+    if (!recentSearchedSongs || recentSearchedSongs.length === 0) {
+        tray.innerHTML = '<div style="padding:100px 40px; text-align:center; color:#555; font-size:15px; font-weight:500;"> Search JioSaavn, Audius & Cloud...</div>';
         return;
     }
 
-    // 1. FULL PAGE TRAY SETUP
-    tray.style.cssText = `
-        display: block !important;
-        position: fixed !important;
-        top: 0 !important; left: 0 !important;
-        width: 100vw !important; height: 100vh !important;
-        background: #000 !important;
-        z-index: 10000 !important;
-        overflow-y: auto !important;
-        padding: 20px 0 160px 0 !important;
-    `;
-
-    // 2. DYNAMIC HEADER INJECTION
-    // Hum yahan "Search results for..." wala header pehle hi daal rahe hain
     tray.innerHTML = `
-        <div style="padding: 60px 20px 20px 20px;">
-            <p style="color: #8e8e93; font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 5px;">Search results for</p>
-            <h1 style="color: white; font-size: 28px; font-weight: 800; margin: 0; letter-spacing: -1px;">"${rawQuery}"</h1>
+        <div style="padding: 58px 20px 10px 20px; display: flex; justify-content: space-between; align-items: center;">
+            <h2 style="color: #ffffff; font-size: 20px; font-weight: 800; margin: 0; letter-spacing: -0.4px;">Recently Searched</h2>
+            <span onclick="clearRecentSearchHistory()" style="color: #ff3b30; font-size: 13px; font-weight: 600; cursor: pointer;">Clear</span>
         </div>
-        <div id="search-items-container">
-            <div style="padding:20px; text-align:center; color:#8e8e93; font-size:13px;"> Searching...</div>
-        </div>
+        <div id="recent-search-history-list" style="height: auto !important; max-height: none !important; overflow: visible !important; padding-bottom: 120px !important;"></div>
     `;
 
-    const resultsContainer = document.getElementById('search-items-container');
-    const subNavs = document.querySelectorAll('.library-sub-nav');
-    subNavs.forEach(nav => nav.style.setProperty('display', 'none', 'important'));
+    const listEl = document.getElementById('recent-search-history-list');
+    recentSearchedSongs.forEach((song) => {
+        renderSearchRow(song.name, song.artist, song.img || defaultImg, song, 'cloudinary', listEl);
+    });
+}
+
+
+function clearRecentSearchHistory() {
+    recentSearchedSongs = [];
+    localStorage.setItem('am_recent_searched_songs_v1', '[]');
+    fetch(VAULT_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ searchHistory: [] })
+    }).catch(() => {});
+    renderRecentSearchHistoryTray(document.getElementById('global-search-results'));
+}
+
+
+/* ============================================================================
+    HYBRID ONLINE ENGINE (JIOSAAVN 320KBPS + AUDIUS + YOUTUBE BRAIN)
+   ============================================================================ */
+const SAAVN_MIRRORS = [
+    'https://saavn.sumit.co/api/search/songs',
+    'https://jiosaavn-api-privatecvc2.vercel.app/search/songs',
+    'https://jiosavan-api-with-playlist.vercel.app/api/search/songs',
+    'https://saavn.dev/api/search/songs'
+];
+
+const AUDIUS_MIRRORS = [
+    'https://discoveryprovider.audius.co',
+    'https://discoveryprovider2.audius.co'
+];
+
+const PIPED_YT_MIRRORS = [
+    'https://pipedapi.kavin.rocks',
+    'https://pipedapi.adminforge.de',
+    'https://api.piped.projectsegfau.lt'
+];
+
+const INVIDIOUS_YT_MIRRORS = [
+    'https://inv.nadeko.net',
+    'https://yt.artemislena.eu',
+    'https://invidious.nerdvpn.de'
+];
+
+async function fetchJsonWithTimeout(url, ms = 6000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    try {
+        const res = await fetch(url, { signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return await res.json();
+    } catch (e) {
+        clearTimeout(timer);
+        throw e;
+    }
+}
+
+function decodeEntitiesSafe(str) {
+    if (!str) return '';
+    const t = document.createElement('textarea');
+    t.innerHTML = str;
+    return t.value;
+}
+
+function parseSaavnSongItem(item) {
+    const downloads = item.downloadUrl || [];
+    const bestAudio = downloads.find(d => d.quality === '320kbps')
+        || downloads.find(d => d.quality === '160kbps')
+        || downloads[downloads.length - 1];
+    const images = item.image || [];
+    const bestImg = images.find(i => i.quality === '500x500')
+        || images.find(i => i.quality === '150x150')
+        || images[images.length - 1];
+    const artists = item.artists?.primary?.map(a => a.name).join(', ')
+        || item.primaryArtists
+        || item.subtitle
+        || 'JioSaavn Artist';
+
+    const rawUrl = bestAudio?.url || bestAudio?.link || '';
+    const rawImg = bestImg?.url || bestImg?.link || defaultImg;
+
+    return {
+        name: decodeEntitiesSafe(item.name || item.title || 'Untitled'),
+        artist: decodeEntitiesSafe(artists),
+        url: rawUrl.replace(/^http:\/\//i, 'https://'),
+        img: rawImg.replace(/^http:\/\//i, 'https://').replace('150x150', '500x500'),
+        playCount: Number(item.playCount || item.play_count || 0),
+        year: item.year || '',
+        isHybrid: true,
+        hybridSource: 'JioSaavn 320k',
+        saavnId: item.id
+    };
+
+}
+
+async function searchJioSaavnTracks(query, limit = 15) {
+    const mirrorPromises = SAAVN_MIRRORS.map(async (base) => {
+        const json = await fetchJsonWithTimeout(`${base}?query=${encodeURIComponent(query)}&limit=${limit}`, 6000);
+        const list = json?.data?.results || json?.results || [];
+        if (!Array.isArray(list) || list.length === 0) throw new Error('Empty');
+        const parsed = list.map(parseSaavnSongItem).filter(s => s.url);
+        if (parsed.length === 0) throw new Error('No playable URL');
+        return parsed;
+    });
 
     try {
-        let seenNames = new Set();
-        let matchesFound = false;
-        let queryLower = rawQuery.toLowerCase();
+        return await Promise.any(mirrorPromises);
+    } catch (e) {}
 
-        // SEARCH LOGIC
-        const cloudMatches = (window.cloudMusicCache || []).filter(s => 
-            s.name.toLowerCase().includes(queryLower) || (s.artist && s.artist.toLowerCase().includes(queryLower))
-        );
-        
-        resultsContainer.innerHTML = ''; // Loading hatao
+    for (const base of SAAVN_MIRRORS) {
+        try {
+            const globalUrl = base.replace('/search/songs', '/search');
+            const json = await fetchJsonWithTimeout(`${globalUrl}?query=${encodeURIComponent(query)}`, 5500);
+            const list = json?.data?.songs?.results || json?.songs?.results || [];
+            const parsed = list.map(parseSaavnSongItem).filter(s => s.url);
+            if (parsed.length > 0) return parsed;
+        } catch (e) {}
+    }
+    return [];
+}
 
-        // RENDER CLOUD
-        cloudMatches.forEach(song => {
-            renderSearchRow(song.name, song.artist, song.img, song, 'cloudinary', resultsContainer);
-            seenNames.add(song.name.toLowerCase());
-            matchesFound = true;
+async function searchAudiusTracks(query, limit = 8) {
+    for (const node of AUDIUS_MIRRORS) {
+        try {
+            const json = await fetchJsonWithTimeout(`${node}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=${limit}&app_name=AppleMusicPro`, 5500);
+            const list = json?.data || [];
+            if (!Array.isArray(list)) continue;
+
+            return list.map(t => ({
+                name: t.title || 'Untitled',
+                artist: t.user?.name || 'Audius Artist',
+                url: `${node}/v1/tracks/${t.id}/stream?app_name=AppleMusicPro`,
+                img: t.artwork?.['480x480'] || t.artwork?.['150x150'] || defaultImg,
+                isHybrid: true,
+                hybridSource: 'Audius'
+            }));
+        } catch (e) {}
+    }
+    return [];
+}
+
+/* ===  YOUTUBE CONSENSUS + POPULARITY → JIOSAAVN 320KBPS ENGINE === */
+function deduplicateSaavnWords(str) {
+    const seen = new Set();
+    return (str || '')
+        .split(/\s+/)
+        .filter(w => {
+            const low = w.toLowerCase().replace(/[^a-z0-9]/g, '');
+            if (!low || seen.has(low)) return false;
+            seen.add(low);
+            return true;
+        })
+        .join(' ');
+}
+
+const CURRENT_YEAR = new Date().getFullYear();
+
+function buildSaavnQueryFromYt(rawTitle = "", channelTitle = "") {
+    let clean = decodeEntitiesSafe(rawTitle).split(/\s*[|\•\—]\s*/)[0];
+    clean = clean.replace(/[\(\[\{][^)\]\}]*(official|video|audio|lyrical|lyrics|full|song|hd|4k|8k|mv|status|remix|cover|lofi|slowed|reverb|bass|boosted|teaser|promo|visualizer|live|unplugged|original)[^)\]\}]*[\)\]\}]/gi, " ");
+    clean = clean.replace(/\b(official|video|audio|lyrical|lyrics|full|song|songs|new|latest|punjabi|hindi|haryanvi|hd|4k|8k|mv|status|whatsapp|reel|shorts|feat|ft\.?|prod\.?|by|music|records|label|t-series|zee|sony|tips|yrf|saregama|speed|white hill|desire|original)\b/gi, " ");
+    clean = clean.replace(/[^\w\s&'-]/g, " ").replace(/\s+/g, " ").trim();
+
+    if (clean.split(" ").length < 2 && channelTitle) {
+        const ch = decodeEntitiesSafe(channelTitle).replace(/\b(official|music|records|vevo|topic|channel|entertainment)\b/gi, "").trim();
+        if (ch) clean = `${clean} ${ch}`.trim();
+    }
+    return deduplicateSaavnWords(clean.slice(0, 60).trim());
+}
+
+function extractYtConsensusQuery(queries = []) {
+    if (queries.length < 2) return queries[0] || "";
+    const freq = new Map();
+    queries.slice(0, 6).forEach(q => {
+        const words = new Set(q.toLowerCase().split(/\s+/).filter(w => w.length > 2));
+        words.forEach(w => freq.set(w, (freq.get(w) || 0) + 1));
+    });
+    return Array.from(freq.entries())
+        .filter(([, count]) => count >= 2)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4)
+        .map(([w]) => w)
+        .join(" ")
+        .trim();
+}
+
+async function searchByLyricsOrYouTube(query, limit = 6) {
+    if (!query || query.trim().length < 3) return [];
+    const words = query.trim().split(/\s+/).length;
+    const trackMap = new Map();
+
+    // 1. LRCLIB exact lyric search
+    if (words >= 3) {
+        try {
+            const lrcRes = await fetchJsonWithTimeout(
+                `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
+                4500
+            );
+            if (Array.isArray(lrcRes) && lrcRes.length > 0) {
+                const top = lrcRes.slice(0, 4);
+                await Promise.all(
+                    top.map(async (item, idx) => {
+                        const cleanQ = `${item.trackName || ""} ${item.artistName || ""}`.trim();
+                        if (!cleanQ) return;
+                        const list = await searchJioSaavnTracks(cleanQ, 2).catch(() => []);
+                        list.forEach((tr, rIdx) => {
+                            const yearNum = Number(tr.year) || CURRENT_YEAR;
+                            const yearBonus = Math.max(0, Math.min(30, (CURRENT_YEAR - yearNum) * 3));
+                            const score = 200 + Math.log10((tr.playCount || 0) + 1) * 18 + yearBonus - idx * 15 - rIdx * 8;
+                            const ex = trackMap.get(tr.url);
+                            if (!ex || score > ex.score) {
+                                trackMap.set(tr.url, { ...tr, score, hybridSource: "Exact Lyric" });
+                            }
+                        });
+                    })
+                );
+                if (trackMap.size > 0) {
+                    return Array.from(trackMap.values()).sort((a, b) => b.score - a.score);
+                }
+            }
+        } catch (e) {}
+    }
+
+    // 2. Dual YouTube Consensus ("lyrics" + "original") + Oldest Upload Priority
+    try {
+        const [ytLyricsData, ytOrigData] = await Promise.all([
+            fetchJsonWithTimeout(`https://music-brain.v9kt5p79d4.workers.dev/yt-search?q=${encodeURIComponent(query + " lyrics")}`, 5000).catch(() => ({ items: [] })),
+            fetchJsonWithTimeout(`https://music-brain.v9kt5p79d4.workers.dev/yt-search?q=${encodeURIComponent(query + " original")}`, 5000).catch(() => ({ items: [] }))
+        ]);
+
+        const rawItems = [
+            ...(ytLyricsData?.items || []),
+            ...(ytOrigData?.items || [])
+        ];
+        if (!rawItems.length) return [];
+
+        const seenYt = new Set();
+        const parsedYt = [];
+        rawItems.forEach(it => {
+            const id = it.id?.videoId || it.snippet?.title || "";
+            if (!id || seenYt.has(id)) return;
+            seenYt.add(id);
+
+            const rawDate = it.snippet?.publishedAt;
+            const ts = rawDate ? new Date(rawDate).getTime() : Infinity;
+            const ytYear = rawDate ? new Date(rawDate).getFullYear() : "";
+            const sq = buildSaavnQueryFromYt(it.snippet?.title, it.snippet?.channelTitle);
+            if (sq) {
+                parsedYt.push({ sq, ts: Number.isNaN(ts) ? Infinity : ts, ytYear });
+            }
         });
 
-        // DRIVE SEARCH (If applicable)
-        if (typeof gapi !== 'undefined' && gapi.client.drive && accessToken) {
-            const driveRes = await gapi.client.drive.files.list({
-                'q': `'${DRIVE_FOLDER_ID}' in parents and name contains '${rawQuery}' and trashed = false`,
-                'fields': 'files(id, name)', 'pageSize': 5
+        parsedYt.sort((a, b) => a.ts - b.ts);
+
+        const saavnEntries = [];
+        const seenQ = new Set();
+        parsedYt.forEach(entry => {
+            const k = entry.sq.toLowerCase();
+            if (!seenQ.has(k)) {
+                seenQ.add(k);
+                saavnEntries.push(entry);
+            }
+        });
+
+        const consensusQ = extractYtConsensusQuery(saavnEntries.map(e => e.sq));
+        if (consensusQ && !seenQ.has(consensusQ.toLowerCase())) {
+            saavnEntries.unshift({
+                sq: consensusQ,
+                ts: saavnEntries[0]?.ts || Infinity,
+                ytYear: saavnEntries[0]?.ytYear || ""
             });
-            for (const file of (driveRes.result.files || [])) {
-                let clean = file.name.replace(/\.[^/.]+$/, "");
-                if(!seenNames.has(clean.toLowerCase())) {
-                    const meta = await fetchMusicMeta(null, clean);
-                    renderSearchRow(meta.title || clean, "Google Drive", meta.artwork || defaultImg, file.id, 'drive', resultsContainer);
-                    matchesFound = true;
+        }
+
+        await Promise.all(
+            saavnEntries.slice(0, limit).map(async (entry, qIdx) => {
+                const list = await searchJioSaavnTracks(entry.sq, 3).catch(() => []);
+                list.forEach((tr, rIdx) => {
+                    const ageBonus = entry.ts !== Infinity ? Math.max(0, (6 - qIdx) * 9) : 0;
+                    const popScore = Math.log10((tr.playCount || 0) + 1) * 16;
+                    const rankScore = Math.max(0, (6 - qIdx) * 10) + Math.max(0, (3 - rIdx) * 7);
+                    const total = popScore + rankScore + ageBonus;
+
+                    const ex = trackMap.get(tr.url);
+                    if (!ex || total > ex.score) {
+                        trackMap.set(tr.url, {
+                            ...tr,
+                            ytYear: entry.ytYear || "",
+                            score: total,
+                            hybridSource: "YT Lyrics"
+                        });
+                    }
+                });
+            })
+        );
+        return Array.from(trackMap.values()).sort((a, b) => b.score - a.score);
+    } catch (e) {
+        return [];
+    }
+}
+
+
+
+function cleanYtTitleForSaavn(rawTitle, channel = '') {
+    if (!rawTitle) return null;
+    let cleaned = decodeEntitiesSafe(rawTitle)
+        .replace(/[\(\[\{](official\s*(music\s*)?video|official\s*audio|lyrical(\s*video)?|full\s*(video\s*)?song|4k|hd|8k|visualizer|live|remix|bass\s*boosted|slowed\s*\+?\s*reverb|audio|video|status|teaser|trailer|promo)[\)\]\}]/gi, '')
+        .replace(/\|.*$/g, '')
+        .replace(/\b(official\s*video|official\s*audio|full\s*song|lyrical\s*video|hd\s*video|4k\s*video)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (!cleaned || cleaned.length < 2) return null;
+
+    let artist = decodeEntitiesSafe(channel || '')
+        .replace(/\s*-\s*Topic$/i, '')
+        .replace(/\b(VEVO|Official|Music|Records|T-Series|Sony Music India|Zee Music Company|Speed Records|YRF)\b/gi, '')
+        .trim();
+
+    let title = cleaned;
+    if (cleaned.includes(' - ')) {
+        const parts = cleaned.split(' - ').map(p => p.trim()).filter(Boolean);
+        if (parts.length >= 2) {
+            if (!artist) artist = parts[0];
+            title = parts[1];
+        }
+    }
+
+    const searchTitle = title.replace(/\s*(ft\.|feat\.|featuring)\s+.*$/i, '').trim();
+    return {
+        title: searchTitle || cleaned,
+        artist: artist || '',
+        query: artist ? `${searchTitle} ${artist}` : searchTitle
+    };
+}
+
+let ytUpNextQueue = JSON.parse(localStorage.getItem('am_locked_yt_queue_v1') || '[]');
+
+let ytUpNextLoading = false;
+let lastYtSeedTitle = '';
+const ytSmartPlayedHistory = new Set();
+
+function saveLockedSmartQueue() {
+    try {
+        localStorage.setItem('am_locked_yt_queue_v1', JSON.stringify(ytUpNextQueue));
+    } catch (e) {}
+}
+
+function normalizeTrackTitleForHistory(title) {
+    return (title || '')
+        .toLowerCase()
+        .replace(/\(.*?\)|\[.*?\]/g, '')
+        .replace(/[^a-z0-9]/g, '')
+        .trim();
+}
+
+function getCleanSearchSeedForSong(song) {
+    const cleanTitle = (song.name || '')
+        .replace(/\(.*?\)|\[.*?\]/g, '')
+        .replace(/_/g, ' ')
+        .trim();
+    const rawArtist = (song.artist || '').trim();
+    const validArtist = (!rawArtist || /cloud\s*source|unknown|local\s*storage|google\s*drive/i.test(rawArtist))
+        ? ''
+        : rawArtist.split(',')[0].trim();
+    return {
+        cleanTitle,
+        validArtist,
+        searchQuery: validArtist ? `${cleanTitle} ${validArtist}` : cleanTitle
+    };
+}
+
+async function fetchYouTubeBrainSuggestions(song, appendMode = false) {
+    if (!song) return;
+
+    // Agar purana fetch chal raha tha aur naya fresh gaana aaya hai, toh usse overwrite karne ke liye request ID use karo
+    const reqId = (window.__ytQueueReqId = (window.__ytQueueReqId || 0) + 1);
+    ytUpNextLoading = true;
+    lastYtSeedTitle = song.name || '';
+
+    if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+
+    const currNorm = normalizeTrackTitleForHistory(song.name);
+    if (currNorm) ytSmartPlayedHistory.add(currNorm);
+
+    const { cleanTitle, validArtist, searchQuery } = getCleanSearchSeedForSong(song);
+    let rawList = [];
+
+    // 1. Optional YouTube Data API v3
+    const ytKey = localStorage.getItem('yt_api_key') || '';
+    if (ytKey) {
+        try {
+            const ytRes = await fetchJsonWithTimeout(`https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoCategoryId=10&maxResults=15&q=${encodeURIComponent(searchQuery + ' song')}&key=${encodeURIComponent(ytKey)}`, 5500);
+            rawList = (ytRes?.items || []).map(it => ({
+                title: it.snippet?.title || '',
+                channel: it.snippet?.channelTitle || ''
+            }));
+        } catch (e) {}
+    }
+
+    // 2. Piped YouTube Graph Mirrors
+    if (rawList.length === 0) {
+        for (const mirror of PIPED_YT_MIRRORS) {
+            try {
+                const sJson = await fetchJsonWithTimeout(`${mirror}/search?q=${encodeURIComponent(searchQuery + ' audio')}&filter=music_songs`, 4500);
+                const first = (sJson?.items || []).find(i => i.url && i.url.includes('/watch?v='));
+                const vid = first?.url?.split('v=')[1]?.split('&')[0];
+                if (!vid) continue;
+                const stJson = await fetchJsonWithTimeout(`${mirror}/streams/${vid}`, 4500);
+                const rel = stJson?.relatedStreams || [];
+                if (rel.length > 0) {
+                    rawList = rel.slice(0, 18).map(r => ({ title: r.title || '', channel: r.uploaderName || '' }));
+                    break;
                 }
+            } catch (e) {}
+        }
+    }
+
+    // 3. Invidious YouTube Graph Mirrors
+    if (rawList.length === 0) {
+        for (const mirror of INVIDIOUS_YT_MIRRORS) {
+            try {
+                const sList = await fetchJsonWithTimeout(`${mirror}/api/v1/search?q=${encodeURIComponent(searchQuery + ' song')}&type=video`, 4500);
+                const first = Array.isArray(sList) ? sList[0] : null;
+                if (!first?.videoId) continue;
+                const vMeta = await fetchJsonWithTimeout(`${mirror}/api/v1/videos/${first.videoId}`, 4500);
+                const recs = vMeta?.recommendedVideos || [];
+                if (recs.length > 0) {
+                    rawList = recs.slice(0, 18).map(r => ({ title: r.title || '', channel: r.author || '' }));
+                    break;
+                }
+            } catch (e) {}
+        }
+    }
+
+    // 4. Guaranteed JioSaavn Engine Fallback (Works for Cloudinary, Drive & JioSaavn!)
+    if (rawList.length === 0) {
+        let targetSaavnId = song.saavnId || null;
+        let resolvedArtist = validArtist;
+
+        if (!targetSaavnId) {
+            const seedMatches = await searchJioSaavnTracks(searchQuery, 2);
+            if (seedMatches[0]) {
+                targetSaavnId = seedMatches[0].saavnId;
+                if (!resolvedArtist) resolvedArtist = seedMatches[0].artist.split(',')[0].trim();
             }
         }
 
-        if (!matchesFound) {
-            resultsContainer.innerHTML = `<p style="text-align:center; padding:40px; color:#666; font-size:14px;">No results for "${rawQuery}"</p>`;
+        if (targetSaavnId) {
+            for (const base of SAAVN_MIRRORS) {
+                try {
+                    const root = base.replace('/search/songs', '');
+                    const sg = await fetchJsonWithTimeout(`${root}/songs/${targetSaavnId}/suggestions?limit=15`, 5000);
+                    if (Array.isArray(sg?.data) && sg.data.length > 0) {
+                        rawList = sg.data.map(it => ({
+                            title: it.name || it.title || '',
+                            channel: it.artists?.primary?.[0]?.name || resolvedArtist
+                        }));
+                        break;
+                    }
+                } catch (e) {}
+            }
         }
-    } catch (err) { console.error(err); }
-}
 
+        if (rawList.length === 0) {
+            // Song title se keyword search MAT karo — sirf Artist ke popular gaane lao
+            const safeArtist = (resolvedArtist || '').split(',')[0].trim();
+            const fallbackQuery = safeArtist ? `${safeArtist} best songs` : 'trending bollywood romantic songs';
+            const saavnFallback = await searchJioSaavnTracks(fallbackQuery, 18);
 
-//  UI RENDERER (Clean Row Style)
-function renderSearchRow(title, artist, img, data, type, target) {
-    const div = document.createElement('div');
-    div.className = 'song-item'; 
-    // Margin aur Padding Library se match karne ke liye
-    div.style.cssText = "display: flex; align-items: center; justify-content: space-between; padding: 8px 16px; width: 100%; box-sizing: border-box;";
-    
-    let action, badge, indexForMenu;
-    if (type === 'cloudinary') {
-        action = `playSelectedCloudSong(${JSON.stringify(data).replace(/"/g, '&quot;')})`;
-        badge = '☁️ Cloud';
-        indexForMenu = 0; 
-    } else if (type === 'drive') {
-        action = `fetchMusicMeta('${data}', '${title.replace(/'/g, "\\'")}')`;
-        badge = '📁 Drive';
-        indexForMenu = data;
-    } else {
-        badge = '💿 Library';
-        action = `loadSong(${data}); maximizePlayer();`;
-        indexForMenu = data;
+            // Current song ke keyword/remix/8D duplicates filter karo
+            const currentWords = cleanTitle.toLowerCase().split(/\s+/).filter(w => w.length > 2);
+            const filtered = saavnFallback.filter(t => {
+                const low = (t.name || '').toLowerCase();
+                if (/(8d audio|lyrical song|full video|reprise|slowed|reverb|karaoke|status)/i.test(low)) return false;
+                const overlap = currentWords.filter(w => low.includes(w)).length;
+                if (currentWords.length > 0 && overlap >= currentWords.length) return false;
+                return true;
+            });
+
+            rawList = (filtered.length > 0 ? filtered : saavnFallback).map(t => ({
+                title: t.name,
+                channel: t.artist,
+                preResolved: t
+            }));
+        }
     }
 
-        div.innerHTML = `
-        <div class="song-info-container" onclick="${action}" style="display: flex !important; align-items: center !important; flex: 1 !important; padding: 0px 10px !important; cursor: pointer;">
-            <img src="${img}" style="width: 48px !important; height: 48px !important; border-radius: 6px !important; object-fit: cover !important; flex-shrink: 0 !important;">
-            
-            <div style="margin-left: 14px !important; display: flex !important; flex-direction: column !important; justify-content: center !important; overflow: hidden !important; flex: 1 !important;">
-                <h4 style="font-size: 15px !important; margin: 0 !important; color: white !important; white-space: nowrap !important; text-overflow: ellipsis !important; overflow: hidden !important; font-weight: 500 !important; line-height: 1.2 !important;">${title}</h4>
-                <p style="font-size: 12px !important; margin: 3px 0 0 !important; color: #8e8e93 !important; white-space: nowrap !important; text-overflow: ellipsis !important; overflow: hidden !important;">${badge} • ${artist}</p>
-            </div>
-        </div>
 
-        <div class="song-menu-btn" onclick="event.stopPropagation(); openSongMenu(event, ${indexForMenu})" style="padding: 10px 16px !important; display: flex !important; align-items: center !important; cursor: pointer;">
-            <i class="fas fa-ellipsis-v" style="color: #8e8e93 !important; font-size: 14px !important;"></i>
-        </div>
-    `;
-    target.appendChild(div);
-}
+    const blockedNorms = new Set(ytSmartPlayedHistory);
+    ytUpNextQueue.forEach(qItem => {
+        const n = normalizeTrackTitleForHistory(qItem.title);
+        if (n) blockedNorms.add(n);
+    });
 
+    // Current song ke words nikaalo (e.g. "casa", "tupka", "anthemo")
+    const seedWords = cleanTitle.toLowerCase().split(/\s+/).filter(w => w.length > 2);
 
-// 4. CLOUD PLAYBACK HELPER: Search se Cloud gaana bajane ke liye
-function playSelectedCloudSong(song) {
-    // 1. Check karo agar ye pehle se hai
-    let existingIndex = playlist.findIndex(p => p.url === song.url);
-    
-    if (existingIndex === -1) {
-        // 2. Unshift ki jagah PUSH karo (Taki niche wale gaane na hilein)
-        playlist.push(song);
-        currentIndex = playlist.length - 1;
-    } else {
-        currentIndex = existingIndex;
+    const newlyAdded = [];
+    for (const item of rawList) {
+        const parsed = item.preResolved
+            ? { title: item.preResolved.name, artist: item.preResolved.artist, query: `${item.preResolved.name} ${item.preResolved.artist}`, resolvedTrack: item.preResolved, img: item.preResolved.img }
+            : cleanYtTitleForSaavn(item.title, item.channel);
+
+        if (!parsed) continue;
+        const lowTitle = (parsed.title || '').toLowerCase();
+
+        // 1. Garbage / re-upload / lyrics videos block karo
+        if (/(lyrics|lyrical|8d audio|slowed|reverb|status|karaoke|mashup|jukebox|full video)/i.test(lowTitle)) continue;
+
+        // 2. Current song ke duplicate words block karo (e.g. "Casa Tupka Anthem" -> SKIP!)
+        const matchCount = seedWords.filter(w => lowTitle.includes(w)).length;
+        if (seedWords.length > 0 && matchCount >= Math.min(2, seedWords.length)) continue;
+
+        const norm = normalizeTrackTitleForHistory(parsed.title);
+        if (!norm || blockedNorms.has(norm)) continue;
+
+        blockedNorms.add(norm);
+        ytSmartPlayedHistory.add(norm);
+        newlyAdded.push(parsed);
+        if (newlyAdded.length >= 10) break;
     }
 
-    savePlaylistToDisk();
-    renderPlaylist(); // UI Refresh zaroori hai
-    loadSong(currentIndex);
-    maximizePlayer();
-    
-    const tray = document.getElementById('global-search-results');
-    if(tray) tray.style.display = 'none';
+
+    // Agar beech mein user ne koi aur gaana chala diya ho toh purana response ignore karo
+    if (reqId !== window.__ytQueueReqId) return;
+
+
+    if (appendMode) {
+        ytUpNextQueue = [...ytUpNextQueue, ...newlyAdded];
+    } else {
+        ytUpNextQueue = newlyAdded;
+    }
+
+    window.__smartQueueLocked = true;
+    saveLockedSmartQueue();
+    ytUpNextLoading = false;
+
+    if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+
+    // Background mein saare naye songs ki cover art aur 320kbps stream pre-load karo
+    Promise.allSettled(newlyAdded.map(async (item) => {
+        if (item.resolvedTrack) return;
+        const matches = await searchJioSaavnTracks(item.query, 1);
+        if (matches[0]) {
+            item.resolvedTrack = matches[0];
+            item.img = matches[0].img;
+            item.artist = matches[0].artist || item.artist;
+        }
+    })).then(() => {
+        saveLockedSmartQueue();
+        if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+    });
+}
+
+async function playNextFromYouTubeBrain() {
+    const currentSong = getCurrentlyPlayingSong();
+    if (ytUpNextQueue.length === 0 && currentSong) {
+        window.__smartQueueLocked = false;
+        await fetchYouTubeBrainSuggestions(currentSong, false);
+    }
+
+    while (ytUpNextQueue.length > 0) {
+        const nextItem = ytUpNextQueue.shift();
+        saveLockedSmartQueue();
+        if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+
+        if (typeof showTempMessage === 'function') {
+            showTempMessage(` Smart Shuffle: ${nextItem.title}`);
+        }
+
+        const picked = nextItem.resolvedTrack
+            || (await searchJioSaavnTracks(nextItem.query, 3))[0]
+            || (await searchAudiusTracks(nextItem.query, 2))[0];
+
+        if (picked) {
+            const existingIdx = playlist.findIndex(p => p && p.url === picked.url);
+            window.__playingFromSmartQueue = true;
+
+            if (existingIdx !== -1) {
+                window.__tempPlayingSong = null;
+                currentIndex = existingIdx;
+                loadSong(currentIndex);
+            } else {
+                // Library mein add mat karo — temporarily bajao!
+                window.__tempPlayingSong = picked;
+                playTemporaryOutsideSong(picked);
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 
 
-// IMPORTANT: App load par sync start karo (Sirf ek baar rehna chahiye)
-window.addEventListener('load', startCloudSync);
+
 
 
 
@@ -816,33 +1332,34 @@ let playlist = savedPlaylist && savedPlaylist.length ? savedPlaylist : [
 { 
   "name": "First Kiss", 
   "artist": "Yo Yo Honey Singh,IPSITAA", 
-  "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS91Z3lkdmk4MDNrcDRndTZpZTQ4Y2UvRmlyc3QtS2lzcy1Zby1Zby1Ib25leS1TaW5naC5tcDM/cmxrZXk9dWpkN3lvMzM2cmZvOWptMTIyYW5peXJheSZzdD1sajVzcG8yaCZyYXc9MQ==", 
+  "url": "", 
   "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2430.jpeg"},
-{ "name": "Tere Bina", "artist": "A.R Rahman", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9wOWJnbHprbTd2aGlwZXR1bWh4ZXUvVGVyZS1CaW5hLUd1cnUtMzIwLUticHMubXAzP3Jsa2V5PThyNXNhMm1yZnVreTN5Z2IwZ21jdXpxcTImc3Q9bXFjOGdkMjImcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2375.webp"},
-{ "name": "Sarpanch", "artist": "Masoom sharma,Shiva choudhary", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS82cGg5eTRleDJvajV1dmZpcHFkMXYvU2FycGFuY2gubXAzP3Jsa2V5PWh6Mmg5OXd1Zzl5N3RkbGNtdjJ4aThzbTImc3Q9bjBtenVtbGwmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2407.webp" },
-{ "name": "Circle", "artist": "Amanraj Gill,Manisha Sharma", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS85bjFjOTY3cWNqcWwxeHJzNDF2eTAvQ2lyY2xlLTMyMEticHMtTXItSmF0LmluLm1wMz9ybGtleT1rM2FyeG52cDh6N2kza3RxMGhibXB5YW9kJnN0PTZqY2lxeTkxJnJhdz0x", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2409.webp" },
-{ "name": "Big Things", "artist": "Jordan Sandhu", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9hN3E2MW9vOW14NTAzYTYzeHI2MmYvQmlnLVRoaW5ncy1Kb3JkYW4tU2FuZGh1Lm1wMz9ybGtleT1ldWFnNXc5OXNwZHgzYzN3ejZpeDVjczNwJnN0PWY4NnlrczUxJnJhdz0x", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2420.webp" },
-{ "name": "Lut Le Gaya", "artist": "Shashwat Sachdev", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9mYXZ2b2Z6NTB6NmdncHpmNDI3ejgvTHV0dC1MZS1HYXlhLURodXJhbmRoYXItMzIwLUticHMubXAzP3Jsa2V5PTh2eXBnaXBoZ3hmam1pcXlzaWtxMHJybWYmc3Q9ZDM4NTUyamQmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2408.jpeg" },
-{ "name": "Hopeless", "artist": "Amanraj Gill,Prem Lata", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS82YXVkaWhobnQ5ZWc5bGoyb3R1NDEvSG9wZWxlc3MtMzIwS2Jwcy1Nci1KYXQuaW4ubXAzP3Jsa2V5PXF3bWdtYW01N3NtaHo2eDJpZDlha205M3gmc3Q9N3JuemxoYTEmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2406.webp" },
-{ "name": "Ez-Ez", "artist": "Diljit Dosanjh,Hanuman Kind", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS96NzlhbHJoczZoYXpzYXNjbjJjcHEvRXotRXotRGh1cmFuZGhhci0zMjAtS2Jwcy5tcDM/cmxrZXk9dXlzN3Z4ZTA5bzMyZ3Fuemp6bTVqNTQ3ciZzdD14MXEyN3E5diZyYXc9MQ==", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2381.jpeg" },
-{ "name": "Cheri Cheri Ladies", "artist": "Modern Talking", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9iMmR4NmUwOWl5NWNvdWp0cDhheWQvQ2hlcmktQ2hlcmktTGFkeS1TYW1iYWxwdXJpU3Rhci5Jbi5tcDM/cmxrZXk9b2NzOWY2M3ZrbDN3M2RoYzQyNzl2amp6ciZzdD1iem1vNHZxcyZyYXc9MQ==", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2379.webp" },
-{ "name": "College ki ladkiyon", "artist": "Udit Narayan", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9ocnlxbXNqZmp6bng4ZG85enRrZjUvQ29sbGVnZS1LaS1MYWRraXlhbi1ZZWgtRGlsLUFhc2hpcWFuYS0zMjAtS2Jwcy5tcDM/cmxrZXk9NTlleTg3OHlxcmdjazI2cW9qeXQxZTN6ciZzdD1lY20xYnl3bCZyYXc9MQ==", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2378.jpeg" },
-{ "name": "Aakh Ye Taalibaani", "artist": "Manish Sonipat Aala", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS82aGFheXB0b2RoaTNqNmpzcTVqcWMvQWFraC1ZZS1UYWFsaWJhYW5pLU1hbmlzaC1Tb25pcGF0LUFhbGEtMzIwLUticHMubXAzP3Jsa2V5PTdiNmlrMzJlZnY0b2JoeTl2YnJwNHZ2eTEmc3Q9bXp3NnY4dnMmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2380.jpeg" },
-{ "name": "Financer", "artist": "Bintu Pabra", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9zcXY1bXczeG9lZGVlZHoxaTJnMXAvRmluYW5jZXIubXAzP3Jsa2V5PTBsdTE5M3Flc203amg0Z3YwMGpydjY1bmYmc3Q9b3piZnYwcDQmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2377.webp" },
-{ "name": "Kufar", "artist": "Diljit Dosanjh", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS8zZnZlNmo0cDY2OHhiaGllNzJkc3IvS3VmYXIubXAzP3Jsa2V5PXA5eGc0bWhmeDBoYnNxdjhmODFjeHUwYzImc3Q9amg1c2h6M3QmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2376.webp" },
-{ "name": "Afghan Jalebi", "artist": "8d Audio", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS96dHV2YjQyMzNlbmZyZ2Nkb2xwbnMvQWZnaGFuLUphbGViaS04RC1BdWRpby1Tb25nLVBoYW50b20tU2FpZi1BbGktS2hhbi1LYXRyaW5hLUthaWYtVC1TZXJpZXMubXAzP3Jsa2V5PWc2YTNhMTVlYTMzaXNyNmoxb282NjU2bnUmc3Q9eDIwMmFhcm4mcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2076.jpeg" },
-{ "name": "APSARA", "artist": "Billa Sonipat Aala", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS92OXg3a25pM2FmODhxN3F1ZGVyenkvQXBzYXJhLm1wMz9ybGtleT01Mjg2MGd3ODYzczRuZHB6dzZqcXZwNjdpJnN0PTV1bDN6YjlvJnJhdz0x", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2065.webp" },
-{ "name": "Shkini", "artist": "Guru Randhawa", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS8wZjFmNnhzYTBqZ3J3amdybDd2MWMvU0hLSU5JLUd1cnUtUmFuZGhhd2EubXAzP3Jsa2V5PXBleWZ2MjJ1YTVueTliZHl2ejNkbjhyMWImc3Q9dXY2eTh1YWgmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2056.webp" },
-{ "name": "Shararat", "artist": "Shashwat sachdev", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS96YnZ1dDcyYjBxNnlvanR0eHVscG0vU2hhcmFyYXQtRGh1cmFuZGhhci0zMjAtS2Jwcy5tcDM/cmxrZXk9dnlia2o5MHUzaG9zam4xdDhpeXg4YXlkbyZzdD05bnBhZWZ1eSZyYXc9MQ==", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2461.jpeg" },
-{ "name": "Sira", "artist": "Guru Randhawa,Kiran Bajwa", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9zM2VoYW1tMXh3bmdzcDlpZzc4eW8vU2lycmEtV2l0aG91dC1QcmVqdWRpY2UtMzIwLUticHMubXAzP3Jsa2V5PWRheWcyeWpuZzdhYWJ4aXZva25jeTl6bzMmc3Q9bXgxOGpmdmcmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2487.jpeg" },
-{ "name": "Qatal", "artist": "Guru Randhawa", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS93Zm1kcHUzejZpaGd3amxuaDg2MHYvUWF0YWwtV2l0aG91dC1QcmVqdWRpY2UtMzIwLUticHMubXAzP3Jsa2V5PTJyY2d2YzVjdXJkM2g3NTFqbzFtbGF3d24mc3Q9bnd2N20ycm0mcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2487.jpeg" },
-{ "name": "Suit suit", "artist": "Guru Randhawa", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9jcXk5YnlpdHluaXdtaTVpMXlqa28vU3VpdC1TdWl0LUd1cnUtUmFuZGhhd2EubXAzP3Jsa2V5PWJrNDZwbHhzdTZ5bTd5ZDQxajFvNWtuOHomc3Q9cTkwMnljYjcmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2486.png" },
-{ "name": "Lahore", "artist": "Guru Randhawa", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS80M25jNHpxcnJldjM2aGx3amMxazQvTGFob3JlLm1wMz9ybGtleT03bWswZGZvbGh6MTV5cHo4dGl5aTQ0ZHgyJnN0PXl2emsyNndkJnJhdz0x", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2483.png" },
-{ "name": "Azul", "artist": "Guru Randhawa", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS9tNDdwcDlqejBqMWU3MmlpdzU3a3EvQXp1bC1MYXZpc2gtRGhpbWFuLTMyMC1LYnBzLm1wMz9ybGtleT1vd2lneXJpZTE5Y2U4NGdwd2FzbjRhY3llJnN0PWp2dGlwZ2JzJnJhdz0x", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2475.webp" },
-{ "name": "Brother Louie", "artist": "Modern Talking", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS94a29xZjNlYW9qNnlzaGxlZHNyMmEvQnJvdGhlci1Mb3VpZS1Nb2Rlcm4tVGFsa2luZy5tcDM/cmxrZXk9OWltMDhld2FjMXpvYnA0em1hYzFpc2puOCZzdD14cmxsaTA1cCZyYXc9MQ==", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2474.jpeg" },
-{ "name": "Kaho na kaho", "artist": "Amir jamal,Anu Malik", "url": "aHR0cHM6Ly9kbC5kcm9wYm94dXNlcmNvbnRlbnQuY29tL3NjbC9maS8yNmJlZnF3b2Rwdzl6eHBnOWtrNGkvS2Foby1OYS1LYWhvLVBlbmR1SmF0dC5Db20uU2UubXAzP3Jsa2V5PTl6cnJyajRzbXFtcjFnN3F4aTl1ejZ5a2kmc3Q9Mmt2cTN2N3kmcmF3PTE=", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2473.jpeg" },
+{ "name": "Tere Bina", "artist": "A.R Rahman", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2375.webp"},
+{ "name": "Sarpanch", "artist": "Masoom sharma,Shiva choudhary", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2407.webp" },
+{ "name": "Circle", "artist": "Amanraj Gill,Manisha Sharma", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2409.webp" },
+{ "name": "Big Things", "artist": "Jordan Sandhu", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2420.webp" },
+{ "name": "Lut Le Gaya", "artist": "Shashwat Sachdev", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2408.jpeg" },
+{ "name": "Hopeless", "artist": "Amanraj Gill,Prem Lata", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2406.webp" },
+{ "name": "Ez-Ez", "artist": "Diljit Dosanjh,Hanuman Kind", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2381.jpeg" },
+{ "name": "Cheri Cheri Ladies", "artist": "Modern Talking", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2379.webp" },
+{ "name": "College ki ladkiyon", "artist": "Udit Narayan", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2378.jpeg" },
+{ "name": "Aakh Ye Taalibaani", "artist": "Manish Sonipat Aala", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2380.jpeg" },
+{ "name": "Financer", "artist": "Bintu Pabra", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2377.webp" },
+{ "name": "Kufar", "artist": "Diljit Dosanjh", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2376.webp" },
+{ "name": "Afghan Jalebi", "artist": "8d Audio", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2076.jpeg" },
+{ "name": "APSARA", "artist": "Billa Sonipat Aala", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2065.webp" },
+{ "name": "Shkini", "artist": "Guru Randhawa", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2056.webp" },
+{ "name": "Shararat", "artist": "Shashwat sachdev", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2461.jpeg" },
+{ "name": "Sira", "artist": "Guru Randhawa,Kiran Bajwa", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2487.jpeg" },
+{ "name": "Qatal", "artist": "Guru Randhawa", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2487.jpeg" },
+{ "name": "Suit suit", "artist": "Guru Randhawa", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2486.png" },
+{ "name": "Lahore", "artist": "Guru Randhawa", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2483.png" },
+{ "name": "Azul", "artist": "Guru Randhawa", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2475.webp" },
+{ "name": "Brother Louie", "artist": "Modern Talking", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2474.jpeg" },
+{ "name": "Kaho na kaho", "artist": "Amir jamal,Anu Malik", "url": "", "img": "https://raw.githubusercontent.com/kfw27jmbdw-afk/Apple-music/main/music/IMG_2473.jpeg" },
 
 ];
+
 
 function savePlaylistToDisk() { localStorage.setItem('appPlaylist', JSON.stringify(playlist)); }
 
@@ -965,8 +1482,82 @@ function maximizePlayer() {
     }, 10);
     const mini = document.getElementById('mini-player');
     if(mini) mini.classList.add('hidden');
+
+    if (typeof applyPlayerMarquee === 'function') setTimeout(applyPlayerMarquee, 150);
+
 }
 
+
+/* =================  BACKGROUND PRE-BUFFER ENGINE ================= */
+let preBufferAudio = new Audio();
+preBufferAudio.preload = 'auto';
+preBufferAudio.volume = 0;
+let lastPreBufferedUrl = '';
+
+function resolveWebAudioUrl(song) {
+    if (!song || !song.url || song.isDrive || song.isLocal) return null;
+    if (song.url.startsWith('http') || song.url.startsWith('music/')) {
+        return song.url;
+    }
+    try {
+        let base64String = song.url.trim();
+        while (base64String.length % 4 !== 0) { base64String += '='; }
+        return atob(base64String);
+    } catch (e) {
+        return null;
+    }
+}
+
+function getPredictedNextIndex() {
+    if (!Array.isArray(playlist) || playlist.length <= 1) return -1;
+
+    if (typeof playerQueueMode !== 'undefined' && playerQueueMode === 'playlist') {
+        const plIndices = typeof getActivePlaylistIndices === 'function' ? getActivePlaylistIndices() : [];
+        if (plIndices.length > 0 && !isPlaylistShuffled) {
+            const pos = plIndices.indexOf(currentIndex);
+            if (pos !== -1) return plIndices[(pos + 1) % plIndices.length];
+        }
+    }
+
+    return (currentIndex + 1) % playlist.length;
+}
+
+function preBufferNextTrack() {
+    try {
+        let nextSongObj = null;
+
+        // Smart Shuffle mode mein queue ka pehla gaana pre-buffer karo
+        if (typeof playerQueueMode !== 'undefined' && playerQueueMode === 'smart' && Array.isArray(ytUpNextQueue) && ytUpNextQueue.length > 0) {
+            nextSongObj = ytUpNextQueue[0].resolvedTrack || null;
+        } else {
+            const nextIdx = getPredictedNextIndex();
+            if (nextIdx !== -1) nextSongObj = playlist[nextIdx];
+        }
+
+        if (!nextSongObj) return;
+
+        // 1. Cover Art pre-load
+        if (nextSongObj.img) {
+            const imgPre = new Image();
+            imgPre.src = nextSongObj.img;
+        }
+
+        // 2. Lyrics offline vault mein silent pre-fetch
+        if (typeof fetchAndSaveLyricsOffline === 'function' && nextSongObj.name) {
+            fetchAndSaveLyricsOffline(nextSongObj.artist, nextSongObj.name);
+        }
+
+        // 3. Audio stream pre-buffer (Safari/Chrome cache warm-up)
+        const nextUrl = resolveWebAudioUrl(nextSongObj);
+        if (nextUrl && nextUrl !== lastPreBufferedUrl) {
+            lastPreBufferedUrl = nextUrl;
+            preBufferAudio.src = nextUrl;
+            preBufferAudio.load();
+        }
+    } catch (e) {
+        // Silent fail taaki current playback par koi asar na pade
+    }
+}
 
 
 /* =================  CORE PLAYER LOGIC (RELOAD & LAG FIX) ================= */
@@ -997,86 +1588,14 @@ function fadeOutAudio(durationMs = 180) {
 }
 
 
-function openOfflineAudioDB() {
-    return new Promise((resolve, reject) => {
-        const req = indexedDB.open('AppleMusicOfflineAudioDB', 1);
-        req.onupgradeneeded = () => {
-            if (!req.result.objectStoreNames.contains('tracks')) {
-                req.result.createObjectStore('tracks');
-            }
-        };
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-    });
-}
-
-async function saveOfflineTrackBlob(url, blob) {
-    try {
-        const db = await openOfflineAudioDB();
-        await new Promise((resolve, reject) => {
-            const tx = db.transaction('tracks', 'readwrite');
-            tx.objectStore('tracks').put(blob, url);
-            tx.oncomplete = resolve;
-            tx.onerror = () => reject(tx.error);
-        });
-    } catch (e) {
-        console.warn("IndexedDB save skipped:", e);
-    }
-    try {
-        if ('caches' in window) {
-            const cache = await caches.open('apple-music-v2');
-            await cache.put(url, new Response(blob, {
-                headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': blob.size.toString() }
-            }));
-        }
-    } catch (e) {}
-}
-
-async function resolveOfflineAudioSrc(finalURL) {
-    // 1. Pehle IndexedDB check karo (Installed IPA + Safari dono mein 100% offline chalta hai)
-    try {
-        const db = await openOfflineAudioDB();
-        const blob = await new Promise((resolve) => {
-            const tx = db.transaction('tracks', 'readonly');
-            const req = tx.objectStore('tracks').get(finalURL);
-            req.onsuccess = () => resolve(req.result || null);
-            req.onerror = () => resolve(null);
-        });
-        if (blob && blob.size > 0) {
-            console.log(" Playing from Offline IndexedDB Blob!");
-            return URL.createObjectURL(blob);
-        }
-    } catch (e) {}
-
-    // 2. Fallback: Cache API check karo
-    try {
-        if ('caches' in window) {
-            const cache = await caches.open('apple-music-v2');
-            const cachedRes = await cache.match(finalURL) || await cache.match(finalURL, { ignoreSearch: true });
-            if (cachedRes) {
-                const blob = await cachedRes.blob();
-                if (blob && blob.size > 0) {
-                    return URL.createObjectURL(blob);
-                }
-            }
-        }
-    } catch (e) {}
-
-    return finalURL;
-}
-
-
 async function loadSong(index) {
     currentIndex = index;
     const s = playlist[index];
     if(!s || !audio) return;
-    SongMindEngine.ensureTag(s);
+SongMindEngine.ensureTag(s);
 
-    // --- FAST SWITCH: Purana audio aur purana blob URL turant khatam ---
+    // --- FAST SWITCH: Purana audio turant khatam ---
     audio.pause();
-    if (audio.src && audio.src.startsWith('blob:')) {
-        URL.revokeObjectURL(audio.src);
-    }
     audio.src = ""; 
     updatePlayIcons(false);
 
@@ -1085,7 +1604,8 @@ async function loadSong(index) {
     document.getElementById('player-artist').innerText = s.artist;
     document.getElementById('mini-title').innerText = s.name;
     document.getElementById('mini-artist').innerText = s.artist;
-    
+        if (typeof applyPlayerMarquee === 'function') setTimeout(applyPlayerMarquee, 120);
+
     //  Lyrics Reset & Trigger
     currentLyrics = []; 
     const scroller = document.getElementById('lyrics-scroller');
@@ -1101,7 +1621,13 @@ async function loadSong(index) {
     if(miniImg) miniImg.src = finalImg;
     
     updatePlayerAdaptiveColor(finalImg);
-    updatePlayingUI(); 
+
+    if (typeof updateYtCanvas === 'function') updateYtCanvas(s);
+
+    updatePlayingUI();
+     window.__tempPlayingSong = null;
+    if (typeof updatePlayerPlusButton === 'function') updatePlayerPlusButton(s);
+
     updateMediaSession(s);
 
     const mini = document.getElementById('mini-player');
@@ -1109,6 +1635,31 @@ async function loadSong(index) {
         mini.classList.remove('hidden');
         mini.style.display = 'flex';
         mini.style.opacity = '1';
+    }
+
+    //  Instant Smart Queue Refresh (Drive, Local, Library & Cloudinary sabke liye)
+    if (typeof playerQueueMode !== 'undefined' && playerQueueMode === 'smart') {
+        const playedNorm = normalizeTrackTitleForHistory(s.name);
+        if (playedNorm) ytSmartPlayedHistory.add(playedNorm);
+
+        if (window.__playingFromSmartQueue) {
+            window.__playingFromSmartQueue = false;
+            window.__smartQueueLocked = true;
+
+            if (ytUpNextQueue.length <= 5) {
+                const lastInQueue = ytUpNextQueue[ytUpNextQueue.length - 1];
+                const seedTrack = lastInQueue
+                    ? { name: lastInQueue.title, artist: lastInQueue.artist || s.artist, saavnId: lastInQueue.resolvedTrack?.saavnId }
+                    : s;
+                fetchYouTubeBrainSuggestions(seedTrack, true);
+            }
+        } else {
+            window.__smartQueueLocked = false;
+            ytUpNextQueue = [];
+            saveLockedSmartQueue();
+            fetchYouTubeBrainSuggestions(s, false);
+        }
+        if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
     }
 
     // 2.  AUDIO LOADING LOGIC (Hybrid Switch)
@@ -1154,7 +1705,7 @@ async function loadSong(index) {
             return;
         }
 
-        // --- NORMAL WEB SONGS (Cloudinary/Dropbox/Base64 + Offline Cache Blob) ---
+        // --- NORMAL WEB SONGS (Dropbox/Base64) ---
         let decodedURL;
         if (s.url.startsWith("http") || s.url.startsWith("music/")) {
             decodedURL = s.url;
@@ -1164,12 +1715,18 @@ async function loadSong(index) {
             decodedURL = atob(base64String);
         }
 
-        audio.src = await resolveOfflineAudioSrc(decodedURL);
+                audio.src = decodedURL;
         audio.load();
         audio.play().then(() => updatePlayIcons(true)).catch(() => updatePlayIcons(false));
-        
-        // Normal next song sequence
+
+        // Current song chalne ke 2 sec baad next song background mein pre-buffer karo
+        setTimeout(() => {
+            if (typeof preBufferNextTrack === 'function') preBufferNextTrack();
+        }, 2000);
+
+        // Next song sequence
         audio.onended = () => nextSong();
+
 
     } catch (e) {
         console.error("Playback Error:", e);
@@ -1215,11 +1772,10 @@ let currentModalIndices = [];
 
 async function renderPlaylist() {
     const container = document.getElementById('song-list-container');
-    if(!container) return;
-    
-    const cache = await caches.open('apple-music-v2');
+    if (!container) return;
+
     const isOffline = !navigator.onLine;
-    container.innerHTML = ""; 
+    const fragment = document.createDocumentFragment();
 
     for (let index = 0; index < playlist.length; index++) {
         const song = playlist[index];
@@ -1228,17 +1784,14 @@ async function renderPlaylist() {
         const div = document.createElement('div');
         div.className = "song-item";
         div.id = `browse-row-${index}`;
-        
-                div.dataset.songIdx = index;
-        const isCurrent = (index === currentIndex);
+        div.dataset.songIdx = index;
+        div.style.contentVisibility = "auto";
+        div.style.containIntrinsicSize = "68px";
+
+        const isCurrent = (!window.__tempPlayingSong && index === currentIndex);
+
         const isPaused = isCurrent && audio && audio.paused;
         const isSelected = selectedSongIndices.has(index);
-
-        const isCached = await cache.match(song.url);
-        if (isOffline && !isCached) { 
-            div.style.opacity = "0.3"; 
-            div.style.pointerEvents = "none"; 
-        }
 
         if (isMultiSelectMode && isSelected) {
             div.style.background = "rgba(255, 59, 48, 0.14)";
@@ -1254,7 +1807,7 @@ async function renderPlaylist() {
                         <i class="${isSelected ? 'fas fa-check-circle' : 'far fa-circle'}"></i>
                     </div>
                 ` : ''}
-                <img src="${songImg}" style="flex-shrink: 0;">
+                <img src="${songImg}" loading="lazy" style="flex-shrink: 0;">
                 <div style="min-width: 0; flex: 1;">
                     <h4 style="color: ${isCurrent ? '#1DB954' : 'white'}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${song.name || 'Unknown Title'}</h4>
                     <p style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${song.artist || 'Unknown Artist'}</p>
@@ -1291,54 +1844,109 @@ async function renderPlaylist() {
             }
         };
 
-        container.appendChild(div);
+        fragment.appendChild(div);
     }
-    
+
+    container.innerHTML = "";
+    container.appendChild(fragment);
+
     if (typeof updatePlayingUI === "function") {
         updatePlayingUI();
     }
+
+    // Offline cache check background mein parallel chalao
+    if (isOffline) {
+        caches.open('apple-music-v2').then(cache => {
+            playlist.forEach((song, idx) => {
+                if (!song || !song.url) return;
+                cache.match(song.url).then(isCached => {
+                    if (!isCached) {
+                        const row = document.getElementById(`browse-row-${idx}`);
+                        if (row) {
+                            row.style.opacity = "0.3";
+                            row.style.pointerEvents = "none";
+                        }
+                    }
+                });
+            });
+        }).catch(() => {});
+    }
 }
+
 
 
 
 
 
 /* =================  FIXED: SEEK BAR & LYRICS SYNC ENGINE ================= */
+let lastActiveLyricIdx = -1;
+let lastActiveLyricEl = null;
+
+function resetLyricsScrollState() {
+    lastActiveLyricIdx = -1;
+    lastActiveLyricEl = null;
+    const scroller = document.getElementById('lyrics-scroller');
+    if (scroller) {
+        scroller.style.transform = '';
+        scroller.style.transition = '';
+    }
+    const container = document.getElementById('synced-lyrics-view');
+    if (container) container.scrollTop = 0;
+}
+
 if (audio) {
     audio.ontimeupdate = () => {
-        if (audio.duration) {
-            const seekBar = document.getElementById('seek-bar');
-            const currentText = document.getElementById('current');
-            const durationText = document.getElementById('duration');
+        if (!audio.duration) return;
 
-            // 1. Progress Bar & Time Update
-            if (seekBar) seekBar.value = (audio.currentTime / audio.duration) * 100;
-            if (currentText) currentText.innerText = formatTime(audio.currentTime);
-            if (durationText) durationText.innerText = formatTime(audio.duration);
+        const seekBar = document.getElementById('seek-bar');
+        const currentText = document.getElementById('current');
+        const durationText = document.getElementById('duration');
 
-            // 2.  LYRICS SCROLL ENGINE
-            if (typeof currentLyrics !== 'undefined' && currentLyrics.length > 0) {
-                const currentTime = audio.currentTime;
-                const activeLine = currentLyrics.find((l, i) => 
-                    currentTime >= l.time && (!currentLyrics[i+1] || currentTime < currentLyrics[i+1].time)
-                );
+        // 1. Progress Bar & Time Update
+        if (seekBar) seekBar.value = (audio.currentTime / audio.duration) * 100;
+        if (currentText) currentText.innerText = formatTime(audio.currentTime);
+        if (durationText) durationText.innerText = formatTime(audio.duration);
 
-                if (activeLine) {
-                    document.querySelectorAll('.lyric-line').forEach(l => l.classList.remove('active'));
-                    const el = document.getElementById(`line-${activeLine.index}`);
-                    if (el) {
-                        el.classList.add('active');
-                        const container = document.getElementById('synced-lyrics-view');
-                        if (container) {
-                            const scrollPos = el.offsetTop - (container.offsetHeight / 2) + (el.offsetHeight / 2);
-                            container.scrollTo({ top: scrollPos, behavior: 'smooth' });
-                        }
-                    }
+        // 2.  CLEAN CACHED LYRICS SCROLL ENGINE
+        if (typeof currentLyrics !== 'undefined' && currentLyrics.length > 0) {
+            const currentTime = audio.currentTime;
+            let activeLine = null;
+
+            for (let i = 0; i < currentLyrics.length; i++) {
+                const line = currentLyrics[i];
+                const next = currentLyrics[i + 1];
+                if (currentTime >= line.time && (!next || currentTime < next.time)) {
+                    activeLine = line;
+                    break;
+                }
+            }
+
+            // Sirf tabhi update karo jab line ACTUALLY change ho
+            if (activeLine && activeLine.index !== lastActiveLyricIdx) {
+                if (lastActiveLyricEl) lastActiveLyricEl.classList.remove('active');
+
+                const el = document.getElementById(`line-${activeLine.index}`);
+                const container = document.getElementById('synced-lyrics-view');
+                const scroller = document.getElementById('lyrics-scroller');
+
+                if (el && container && scroller) {
+                    el.classList.add('active');
+                    scroller.style.transform = '';
+                    scroller.style.transition = '';
+                    container.style.overflowY = 'auto';
+
+                    const scrollPos = el.offsetTop - (container.clientHeight / 2) + (el.offsetHeight / 2);
+                    container.scrollTo({ top: Math.max(0, scrollPos), behavior: 'smooth' });
+
+                    lastActiveLyricIdx = activeLine.index;
+                    lastActiveLyricEl = el;
                 }
             }
         }
     };
 }
+
+
 
 // Drag karne par gaana aage-piche karne ke liye
 function seekSong() { 
@@ -1777,8 +2385,10 @@ async function downloadFullPlaylist(playlistName) {
             const res = await fetch(finalURL, fetchOptions);
             if (!res.ok) continue;
 
-                        const blob = await res.blob();
-            await saveOfflineTrackBlob(finalURL, blob);
+            const blob = await res.blob();
+            await cache.put(finalURL, new Response(blob, {
+                headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': blob.size.toString() }
+            }));
             if (typeof fetchAndSaveLyricsOffline === 'function') {
                 await fetchAndSaveLyricsOffline(song.artist, song.name);
             }
@@ -1810,7 +2420,10 @@ function updatePlayingUI() {
     document.querySelectorAll('.song-item h4').forEach(h4 => h4.style.color = 'white');
     document.querySelectorAll('.playing-animation').forEach(a => a.remove());
 
+    if (window.__tempPlayingSong) return; // <-- Yeh line add karni hai
+
     if (typeof currentIndex !== 'number' || currentIndex < 0) return;
+
 
     const allItems = document.querySelectorAll('.song-item');
     allItems.forEach((item) => {
@@ -1992,6 +2605,9 @@ async function deletePlaylist(playlistName) {
 /* ================= NAVIGATION & SEARCH ================= */
 function switchTab(tabName) {
     closeSearchStack();
+
+    if (typeof closeHomeSaavnPlaylist === 'function') closeHomeSaavnPlaylist();
+
     document.querySelectorAll('.tab-content').forEach(screen => screen.style.display = 'none');
     document.querySelectorAll('.nav-item').forEach(item => item.classList.remove('active'));
 
@@ -2058,13 +2674,18 @@ function openSearchStack() {
             position: fixed !important;
             top: 0 !important;
             left: 0 !important;
-            width: 100vw !important;
-            height: 100vh !important;
-            background: #000 !important; 
-            z-index: 10000 !important; /* Mini player (20001) iske upar rahega */
+            right: 0 !important;
+            bottom: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            box-sizing: border-box !important;
+            background: #000000 !important;
+            z-index: 19000 !important;
             overflow-y: auto !important;
-            padding: 80px 0 160px 0 !important;
+            -webkit-overflow-scrolling: touch !important;
+            padding: 20px 0 90px 0 !important;
         `;
+
         tray.innerHTML = '<div style="padding:100px 40px; text-align:center; color:#444; font-size:15px; font-weight:500;"> Search for your favorite music...</div>';
     }
 
@@ -2083,99 +2704,166 @@ function openSearchStack() {
     }, 50);
 }
 
-/* ============================================================
-    COMBINED MASTER SEARCH ENGINE (UNIFIED & COMPLETE)
-   ============================================================ */
+// 1. UNIFIED HYBRID SEARCH LOGIC (Cloud + Live JioSaavn 320k + Audius)
+let hybridSearchSeq = 0;
 
-// 1. UNIFIED HYBRID SEARCH LOGIC
-async function handleHybridSearch() {
-    const rawQuery = document.getElementById('app-search-input').value.trim();
+window.handleHybridSearch = async function() {
+    const dockInp = document.querySelector('.am-search-input');
+    const inputEl = document.getElementById('app-search-input');
     const tray = document.getElementById('global-search-results');
+    if (!tray) return;
+
+    const rawQuery = ((dockInp && dockInp.value) || (inputEl && inputEl.value) || '').trim();
+
     const subNavs = document.querySelectorAll('.library-sub-nav');
+    const mySeq = ++hybridSearchSeq;
     
-    // Agar input khali kar diya user ne
     if (!rawQuery || rawQuery.length < 1) {
-        if (tray) {
-            tray.innerHTML = '<div style="padding:100px 40px; text-align:center; color:#444; font-size:15px; font-weight:500;"> Search for your favorite music...</div>';
-        }
+        renderRecentSearchHistoryTray(tray);
         subNavs.forEach(nav => nav.style.setProperty('display', 'flex', 'important'));
         return;
     }
 
-    // Full Immersion Tray Setup
+
+    document.body.classList.add('search-active');
+    ['home-screen', 'playlist-screen', 'library-screen'].forEach(id => {
+        const sc = document.getElementById(id);
+        if (sc) sc.style.setProperty('visibility', 'hidden', 'important');
+    });
+
     tray.style.cssText = `
         display: block !important;
         position: fixed !important;
-        top: 0 !important; left: 0 !important;
-        width: 100vw !important; height: 100vh !important;
-        background: #000 !important;
-        z-index: 10000 !important;
+        inset: 0 !important;
+        width: 100vw !important;
+        height: 100dvh !important;
+        background: #000000 !important;
+        z-index: 19000 !important;
         overflow-y: auto !important;
-        padding: 20px 0 160px 0 !important;
+
+        padding: 20px 0 90px 0 !important;
+
     `;
 
-    // Dynamic Header Injection
+
     tray.innerHTML = `
-        <div style="padding: 60px 20px 20px 20px;">
+        <div style="padding: 60px 20px 14px 20px;">
             <p style="color: #8e8e93; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 5px;">Search results for</p>
             <h1 style="color: white; font-size: 28px; font-weight: 800; margin: 0; letter-spacing: -1px;">"${rawQuery}"</h1>
         </div>
-        <div id="search-items-container">
-            <div style="padding:20px; text-align:center; color:#8e8e93; font-size:13px;"> Searching...</div>
+        <div id="search-items-container"></div>
+        <div id="hybrid-online-container">
+            <div style="padding:26px 20px; text-align:center; color:#ff3b30; font-size:13.5px; font-weight:600;">
+                <i class="fas fa-spinner fa-spin" style="margin-right:8px;"></i>Searching JioSaavn & Audius...
+            </div>
         </div>
     `;
 
     const resultsContainer = document.getElementById('search-items-container');
+    const onlineContainer = document.getElementById('hybrid-online-container');
     subNavs.forEach(nav => nav.style.setProperty('display', 'none', 'important'));
 
-    try {
-        let seenNames = new Set();
-        let matchesFound = false;
-        let queryLower = rawQuery.toLowerCase();
+    let seenNames = new Set();
+    let localMatchesFound = false;
+    let queryLower = rawQuery.toLowerCase();
 
-        // 1. Search Cloud Cache (Cloudinary)
-        const cloudMatches = (window.cloudMusicCache || []).filter(s => 
-            s.name.toLowerCase().includes(queryLower) || (s.artist && s.artist.toLowerCase().includes(queryLower))
-        );
-        
-        resultsContainer.innerHTML = ''; // Loading placeholder hatao
-
-        cloudMatches.forEach(song => {
-            renderSearchRow(song.name, song.artist, song.img, song, 'cloudinary', resultsContainer);
-            seenNames.add(song.name.toLowerCase());
-            matchesFound = true;
-        });
-
-        // 2. Search Google Drive
-        if (typeof gapi !== 'undefined' && gapi.client.drive && accessToken) {
-            try {
-                const driveRes = await gapi.client.drive.files.list({
-                    'q': `'${DRIVE_FOLDER_ID}' in parents and name contains '${rawQuery}' and trashed = false`,
-                    'fields': 'files(id, name)', 
-                    'pageSize': 6
-                });
-                for (const file of (driveRes.result.files || [])) {
-                    let clean = file.name.replace(/\.[^/.]+$/, "");
-                    if (!seenNames.has(clean.toLowerCase())) {
-                        const meta = await fetchMusicMeta(null, clean);
-                        renderSearchRow(meta.title || clean, "Google Drive", meta.artwork || defaultImg, file.id, 'drive', resultsContainer);
-                        seenNames.add(clean.toLowerCase());
-                        matchesFound = true;
-                    }
-                }
-            } catch (driveErr) {
-                console.error("Drive Search Error:", driveErr);
+    // 1. Pehle Tere Local / Playlist / Cloud Gaane Dikhao
+    playlist.forEach((song, idx) => {
+        if (!song) return;
+        if ((song.name && song.name.toLowerCase().includes(queryLower)) ||
+            (song.artist && song.artist.toLowerCase().includes(queryLower))) {
+            const key = `${song.name.toLowerCase()}__${(song.artist || '').toLowerCase()}`;
+            if (!seenNames.has(key)) {
+                renderSearchRow(song.name, song.artist || 'Library', song.img || defaultImg, idx, 'library', resultsContainer);
+                seenNames.add(key);
+                localMatchesFound = true;
             }
         }
+    });
 
-        // Empty state
-        if (!matchesFound) {
-            resultsContainer.innerHTML = `<div style="text-align:center; padding:100px 40px; color:#666; font-size:14px;">No results for "${rawQuery}"</div>`;
+    // 2. Live JioSaavn + Audius Search
+    if (typeof searchJioSaavnTracks !== 'function') {
+        onlineContainer.innerHTML = `<div style="text-align:center; padding:30px 20px; color:#ff453a; font-size:13px;">⚠️ Online search engine not loaded in script.js</div>`;
+        return;
+    }
+
+    try {
+
+        const isPhraseQuery = rawQuery.trim().split(/\s+/).length >= 2;
+
+        const ytDebouncedPromise = (isPhraseQuery && typeof searchByLyricsOrYouTube === 'function')
+            ? new Promise(resolve => setTimeout(resolve, 650)).then(() => {
+                if (mySeq !== hybridSearchSeq) return [];
+                return searchByLyricsOrYouTube(rawQuery, 5).catch(() => []);
+              })
+            : Promise.resolve([]);
+
+        const [saavnList, ytLyricsList, audiusList] = await Promise.all([
+            searchJioSaavnTracks(rawQuery, 15).catch(() => []),
+            ytDebouncedPromise,
+            (typeof searchAudiusTracks === 'function' ? searchAudiusTracks(rawQuery, 6).catch(() => []) : [])
+        ]);
+
+        if (mySeq !== hybridSearchSeq) return;
+
+        const mergedOnline = new Map();
+        ytLyricsList.forEach(tr => mergedOnline.set(tr.url, tr));
+        saavnList.forEach((tr, idx) => {
+            if (!mergedOnline.has(tr.url)) {
+                const yearNum = Number(tr.year) || CURRENT_YEAR;
+                const yearBonus = Math.max(0, Math.min(40, (CURRENT_YEAR - yearNum) * 5));
+                const score = (isPhraseQuery ? 45 : 120) + Math.log10((tr.playCount || 0) + 1) * 14 + yearBonus - idx * 5;
+                mergedOnline.set(tr.url, { ...tr, score });
+            }
+        });
+        audiusList.forEach((tr, idx) => {
+            if (!mergedOnline.has(tr.url)) {
+                mergedOnline.set(tr.url, { ...tr, score: 20 - idx });
+            }
+        });
+
+        const seenOnlineTitles = new Set();
+        const combinedOnline = Array.from(mergedOnline.values())
+            .sort((a, b) => (b.score || 0) - (a.score || 0))
+            .filter(t => {
+                const cleanKey = (t.name || '')
+                    .toLowerCase()
+                    .replace(/[\(\[].*?[\)\]]/g, '')
+                    .replace(/\b(remix|reprise|lofi|slowed|reverb|unplugged|acoustic|version)\b/g, '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                if (seenOnlineTitles.has(cleanKey)) return false;
+                seenOnlineTitles.add(cleanKey);
+                return true;
+            });
+
+        let onlineCount = 0;
+        onlineContainer.innerHTML = '';
+
+
+        combinedOnline.forEach(song => {
+            const key = `${song.name.toLowerCase()}__${(song.artist || '').toLowerCase()}`;
+            if (!seenNames.has(key)) {
+                renderSearchRow(song.name, song.artist, song.img, song, 'cloudinary', onlineContainer);
+                seenNames.add(key);
+                onlineCount++;
+            }
+        });
+
+        if (onlineCount === 0) {
+            onlineContainer.innerHTML = `
+                <div onclick="handleHybridSearch()" style="text-align:center; padding:32px 20px; color:#8e8e93; font-size:13.5px; cursor:pointer;">
+                    ${localMatchesFound ? 'No extra online matches found on JioSaavn/Audius • Tap to retry' : `No results found for "${rawQuery}" • Tap to retry`}
+                </div>`;
         }
     } catch (err) {
         console.error("Hybrid Search Error:", err);
+        if (onlineContainer) {
+            onlineContainer.innerHTML = `<div onclick="handleHybridSearch()" style="text-align:center; padding:30px 20px; color:#ff453a; font-size:13.5px; cursor:pointer;">⚠️ Online Search Failed — Tap to Retry</div>`;
+        }
     }
-}
+};
+
 
 // 2. SEARCH ROW RENDERER
 function renderSearchRow(title, artist, img, data, type, target) {
@@ -2183,17 +2871,20 @@ function renderSearchRow(title, artist, img, data, type, target) {
     div.className = 'song-item'; 
     div.style.cssText = "display: flex; align-items: center; justify-content: space-between; padding: 8px 16px; width: 100%; box-sizing: border-box;";
     
+
     let action, badge;
     if (type === 'cloudinary') {
         action = `playSelectedCloudSong(${JSON.stringify(data).replace(/"/g, '&quot;')})`;
-        badge = '☁️ Cloud';
+        badge = data.isCloudinary ? '☁️ Cloud' : (data.hybridSource || 'Online');
     } else if (type === 'drive') {
         action = `fetchMusicMeta('${data}', '${title.replace(/'/g, "\\'")}')`;
         badge = '📁 Drive';
     } else {
         badge = '💿 Library';
-        action = `loadSong(${data}); maximizePlayer();`;
+        action = `addSongToSearchHistory(playlist[${data}]); loadSong(${data}); maximizePlayer();`;
     }
+
+
 
     div.innerHTML = `
         <div class="song-info-container" onclick="${action}" style="display: flex !important; align-items: center !important; flex: 1 !important; padding: 0px 10px !important; cursor: pointer; min-width: 0;">
@@ -2248,25 +2939,92 @@ function renderSearchRow(title, artist, img, data, type, target) {
 }
 
 
-// 3. CLOUD PLAYBACK EXECUTION
+// 3. CLOUD PLAYBACK EXECUTION (No auto-add to Library!)
+window.__tempPlayingSong = null;
+
 function playSelectedCloudSong(song) {
-    let existingIndex = playlist.findIndex(p => p.url === song.url);
-    
-    if (existingIndex === -1) {
-        playlist.push(song);
-        currentIndex = playlist.length - 1;
-    } else {
+    if (typeof addSongToSearchHistory === 'function') addSongToSearchHistory(song);
+    const existingIndex = playlist.findIndex(p => p && p.url === song.url);
+
+    if (existingIndex !== -1) {
+        window.__tempPlayingSong = null;
         currentIndex = existingIndex;
+        loadSong(currentIndex);
+    } else {
+        // Play temporarily WITHOUT adding to playlist/library
+        window.__tempPlayingSong = song;
+        playTemporaryOutsideSong(song);
     }
 
-    savePlaylistToDisk();
-    renderPlaylist();
-    loadSong(currentIndex);
     maximizePlayer();
     
     const tray = document.getElementById('global-search-results');
     if (tray) tray.style.display = 'none';
 }
+
+function playTemporaryOutsideSong(s) {
+    if (!s || !audio) return;
+
+    audio.pause();
+    audio.src = '';
+    if (typeof updatePlayIcons === 'function') updatePlayIcons(false);
+
+    document.getElementById('player-title').innerText = s.name;
+    document.getElementById('player-artist').innerText = s.artist;
+    document.getElementById('mini-title').innerText = s.name;
+    document.getElementById('mini-artist').innerText = s.artist;
+    if (typeof applyPlayerMarquee === 'function') setTimeout(applyPlayerMarquee, 120);
+
+    const finalImg = s.img || defaultImg;
+    if (mainImg) mainImg.src = finalImg;
+    const miniImg = document.getElementById('mini-img');
+    if (miniImg) miniImg.src = finalImg;
+
+    if (typeof updatePlayerAdaptiveColor === 'function') updatePlayerAdaptiveColor(finalImg);
+    if (typeof fetchSyncedLyrics === 'function') fetchSyncedLyrics(s.artist, s.name);
+    if (typeof updateYtCanvas === 'function') updateYtCanvas(s);
+    if (typeof updateMediaSession === 'function') updateMediaSession(s);
+
+    const mini = document.getElementById('mini-player');
+    if (mini) {
+        mini.classList.remove('hidden');
+        mini.style.display = 'flex';
+        mini.style.opacity = '1';
+    }
+
+        // Set the + button state (white '+' since it's NOT in library yet)
+    if (typeof updatePlayerPlusButton === 'function') updatePlayerPlusButton(s);
+
+    audio.src = s.url;
+    audio.load();
+    audio.play()
+        .then(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(true); })
+        .catch(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(false); });
+
+    //  Turant naye gaane ke liye Smart Queue refresh start karo!
+    if (typeof playerQueueMode !== 'undefined' && playerQueueMode === 'smart') {
+        if (window.__playingFromSmartQueue) {
+            window.__playingFromSmartQueue = false;
+            window.__smartQueueLocked = true;
+            if (ytUpNextQueue.length <= 5) {
+                const lastInQueue = ytUpNextQueue[ytUpNextQueue.length - 1];
+                const seedTrack = lastInQueue
+                    ? { name: lastInQueue.title, artist: lastInQueue.artist || s.artist, saavnId: lastInQueue.resolvedTrack?.saavnId }
+                    : s;
+                fetchYouTubeBrainSuggestions(seedTrack, true);
+            }
+        } else {
+            window.__smartQueueLocked = false;
+            ytUpNextQueue = [];
+            saveLockedSmartQueue();
+            fetchYouTubeBrainSuggestions(s, false);
+        }
+        if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+    }
+
+    audio.onended = () => nextSong();
+}
+
 
 // 4. KEYBOARD DISMISS ON ENTER
 function finishSearch() {
@@ -2310,6 +3068,7 @@ document.getElementById('app-search-input').addEventListener('keypress', functio
         finishSearch(); // Bar Vanish & Keyboard Hide
     }
 });
+
 
 
 
@@ -2482,23 +3241,36 @@ function showTempMessage(msg) {
     if (!div) {
         div = document.createElement('div');
         div.id = 'temp-msg';
-        div.style.position = 'fixed';
-        div.style.top = '10px';
-        div.style.left = '50%';
-        div.style.transform = 'translateX(-50%)';
-        div.style.background = 'rgba(0,0,0,0.8)';
-        div.style.color = 'white';
-        div.style.padding = '10px 20px';
-        div.style.borderRadius = '10px';
-        div.style.zIndex = '9999';
-        div.style.transition = 'opacity 0.3s ease';
-        div.style.opacity = '0';
         document.body.appendChild(div);
     }
+    div.style.cssText = `
+        position: fixed;
+        top: calc(env(safe-area-inset-top, 16px) + 54px);
+        left: 50%;
+        transform: translateX(-50%);
+        background: rgba(28, 28, 30, 0.92);
+        backdrop-filter: blur(18px);
+        -webkit-backdrop-filter: blur(18px);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        color: #ffffff;
+        padding: 11px 22px;
+        border-radius: 999px;
+        font-size: 14px;
+        font-weight: 600;
+        z-index: 2147483647;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+        pointer-events: none;
+        opacity: 1;
+        transition: opacity 0.3s ease;
+    `;
     div.innerText = msg;
-    div.style.opacity = '1';
-    setTimeout(() => { div.style.opacity = '0'; }, 2500);
+
+    clearTimeout(window.__tempMsgTimer);
+    window.__tempMsgTimer = setTimeout(() => {
+        div.style.opacity = '0';
+    }, 2200);
 }
+
 /* ================= DOWNLOADED SONGS RENDER FIXED ================= */
 /*/* ================= FEATURE: DOWNLOADED SONGS SCANNER ================= */
 function renderDownloadedSongs() {
@@ -2595,29 +3367,164 @@ function renderSongList(entries, container, msg) {
 
 
 
-/* =================  HOME ENGINE INITIALIZATION ================= */
+/* =================  HOME ENGINE (APPLE MUSIC iOS 26 + JIOSAAVN 6H CACHE) ================= */
 
-// 1. History aur Mix ko track karne ke liye variables
+// 1. History aur Cache variables
 let recentPlayed = JSON.parse(localStorage.getItem('recentlyPlayed')) || [];
-let dailyMixIndices = []; // Made For You ko stable rakhne ke liye
+let dailyMixIndices = [];
 
-// Made For You generation (Sirf app khulte hi ya naye session par)
+const HOME_SAAVN_CACHE_KEY = 'am_home_saavn_ios26_v1';
+const HOME_SAAVN_TTL_MS = 6 * 60 * 60 * 1000; // 6 Hours
+
+const HOME_PL_SEARCH_MIRRORS = [
+    'https://saavn.sumit.co/api/search/playlists',
+    'https://jiosavan-api-with-playlist.vercel.app/api/search/playlists',
+    'https://saavn.dev/api/search/playlists'
+];
+const HOME_PL_DETAIL_MIRRORS = [
+    'https://saavn.sumit.co/api/playlists',
+    'https://jiosavan-api-with-playlist.vercel.app/api/playlists',
+    'https://saavn.dev/api/playlists'
+];
+
+let _homeSaavnPlaylists = [];
+let _homeSaavnRows = [];
+
+function getSaavnImgUrl(arr) {
+    const im = Array.isArray(arr) ? arr : [];
+    const best = im.find(i => i.quality === '500x500') || im[im.length - 1];
+    return (best?.url || best?.link || defaultImg).replace(/^http:\/\//i, 'https://').replace('150x150', '500x500');
+}
+
+async function fetchHomeTopPlaylists(query = 'punjabi bollywood hits', limit = 8) {
+    for (const base of HOME_PL_SEARCH_MIRRORS) {
+        try {
+            const json = await fetchJsonWithTimeout(`${base}?query=${encodeURIComponent(query)}&limit=${limit}`, 5500);
+            const list = json?.data?.results || json?.results || [];
+            const parsed = list.map(p => ({
+                id: p.id || '',
+                name: decodeEntitiesSafe(p.name || p.title || 'Playlist'),
+                img: getSaavnImgUrl(p.image),
+                sub: decodeEntitiesSafe(p.subtitle || (p.songCount ? `${p.songCount} Songs` : 'JioSaavn Playlist'))
+            })).filter(p => p.id);
+            if (parsed.length > 0) return parsed;
+        } catch (e) {}
+    }
+    return [];
+}
+
+async function loadHomeSaavnFeed(force = false) {
+    const raw = localStorage.getItem(HOME_SAAVN_CACHE_KEY);
+    if (!force && raw) {
+        try {
+            const c = JSON.parse(raw);
+            if ((Date.now() - (c.ts || 0)) < HOME_SAAVN_TTL_MS && c.data?.playlists?.length) {
+                _homeSaavnPlaylists = c.data.playlists || [];
+                _homeSaavnRows = c.data.songRows || [];
+                return c.data;
+            }
+        } catch (e) {}
+    }
+
+    const [playlists, punjabi, haryanvi, bollywood] = await Promise.all([
+        fetchHomeTopPlaylists('punjabi bollywood hits', 8),
+        searchJioSaavnTracks('latest punjabi hits', 10).catch(() => []),
+        searchJioSaavnTracks('haryanvi hit songs', 10).catch(() => []),
+        searchJioSaavnTracks('trending bollywood songs', 10).catch(() => [])
+    ]);
+
+    const data = {
+        playlists,
+        songRows: [
+            { title: 'Trending Punjabi', items: punjabi },
+            { title: 'Haryanvi Hits', items: haryanvi },
+            { title: 'Bollywood Now', items: bollywood }
+        ]
+    };
+
+    _homeSaavnPlaylists = playlists;
+    _homeSaavnRows = data.songRows;
+    if (playlists.length > 0 || punjabi.length > 0) {
+        localStorage.setItem(HOME_SAAVN_CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
+    }
+
+    // Background prefetch: Home render hone ke baad silently saari playlists cache karo
+    if (playlists.length > 0) {
+        setTimeout(() => prefetchHomePlaylistsTracks(playlists), 1500);
+    }
+
+    return data;
+}
+
+async function prefetchHomePlaylistsTracks(playlists) {
+    window._hspMemCache = window._hspMemCache || {};
+    for (const pl of playlists) {
+        if (!pl || !pl.id) continue;
+        const plCacheKey = `am_pl_tracks_${pl.id}`;
+
+        // Agar already fresh cache hai toh skip karo
+        try {
+            const existing = JSON.parse(localStorage.getItem(plCacheKey) || 'null');
+            if (existing && Array.isArray(existing.tracks) && existing.tracks.length > 0 && (Date.now() - (existing.ts || 0)) < HOME_SAAVN_TTL_MS) {
+                window._hspMemCache[pl.id] = existing.tracks;
+                continue;
+            }
+        } catch (e) {}
+
+        // Background mein fetch karke RAM + localStorage mein save karo
+        for (const base of HOME_PL_DETAIL_MIRRORS) {
+            try {
+                const j = await fetchJsonWithTimeout(`${base}?id=${encodeURIComponent(pl.id)}&limit=35`, 4500);
+                const songs = j?.data?.songs || j?.songs || [];
+                const tracks = songs.map(parseSaavnSongItem).filter(s => s.url).map(t => ({
+                    name: t.name,
+                    artist: t.artist,
+                    url: t.url,
+                    img: t.img,
+                    saavnId: t.saavnId,
+                    isHybrid: true,
+                    hybridSource: 'JioSaavn 320k'
+                }));
+                if (tracks.length > 0) {
+                    window._hspMemCache[pl.id] = tracks;
+                    try {
+                        localStorage.setItem(plCacheKey, JSON.stringify({ ts: Date.now(), tracks }));
+                    } catch (err) {
+                        Object.keys(localStorage)
+                            .filter(k => k.startsWith('am_pl_tracks_'))
+                            .forEach(k => localStorage.removeItem(k));
+                        try {
+                            localStorage.setItem(plCacheKey, JSON.stringify({ ts: Date.now(), tracks }));
+                        } catch (e2) {}
+                    }
+                    break;
+                }
+            } catch (e) {}
+        }
+
+        // Thoda gap taaki phone CPU/network smooth rahe
+        await new Promise(r => setTimeout(r, 400));
+    }
+    console.log(' All Home playlists prefetched in background!');
+}
+
+
+// Made For You generation
 function generateDailyMix() {
     dailyMixIndices = [...Array(playlist.length).keys()]
         .sort(() => 0.5 - Math.random())
-        .slice(0, 8); // Top 8 random songs
+        .slice(0, 8);
 }
 
 // Recently Played logic
 function addToRecent(index) {
     recentPlayed = recentPlayed.filter(i => i !== index);
     recentPlayed.unshift(index);
-    if(recentPlayed.length > 15) recentPlayed.pop(); // Limit history to 15
+    if (recentPlayed.length > 15) recentPlayed.pop();
     localStorage.setItem('recentlyPlayed', JSON.stringify(recentPlayed));
-    
-    // Agar user home screen par hai toh turant UI update karo
-    if(document.getElementById('home-screen').style.display !== 'none') {
-        renderHomeScreen(); 
+
+    if (document.getElementById('home-screen')?.style.display !== 'none') {
+        renderHomeScreen();
     }
 }
 
@@ -2629,29 +3536,108 @@ loadSong = function(index) {
 };
 
 // Main Home Rendering Function
-function renderHomeScreen() {
+
+async function renderHomeScreen() {
     const container = document.getElementById('recent-played-container');
     if (!container) return;
-    container.innerHTML = "";
 
-    let homeHTML = "";
+    // 1. Pehle local cache se turant render karo (safe parsing ke saath)
+    const raw = localStorage.getItem(HOME_SAAVN_CACHE_KEY);
+    let cachedTs = 0;
 
-    // --- ROW 1: RECENTLY PLAYED ---
-    if(recentPlayed.length > 0) {
-        homeHTML += createHomeRow("Recently Played", recentPlayed, true);
+    if (raw) {
+        try {
+            const c = JSON.parse(raw);
+            cachedTs = Number(c.ts || 0);
+            if (_homeSaavnPlaylists.length === 0 && c.data) {
+                _homeSaavnPlaylists = c.data.playlists || [];
+                _homeSaavnRows = c.data.songRows || [];
+            }
+        } catch (e) {
+            cachedTs = 0;
+        }
     }
 
-    // --- ROW 2: MADE FOR YOU (Uses Stable Mix) ---
-    if(dailyMixIndices.length === 0) generateDailyMix();
-    homeHTML += createHomeRow("Made For You", dailyMixIndices, false);
+    drawHomeHTML(container);
 
-    // --- ROW 3+: USER PLAYLISTS (Dynamic Sync) ---
+    // 2. Agar cache missing, corrupt, khali ya 6 ghante se purana hai toh force refresh maaro
+    const isExpired = !cachedTs || (Date.now() - cachedTs) >= HOME_SAAVN_TTL_MS || _homeSaavnPlaylists.length === 0;
+    if (isExpired) {
+        await loadHomeSaavnFeed(true);
+        drawHomeHTML(container);
+    }
+}
+
+
+function drawHomeHTML(container) {
+    let homeHTML = '';
+
+    // --- ROW 1: TOP PICKS FOR YOU (Tall Portrait JioSaavn Playlists) ---
+    if (_homeSaavnPlaylists.length > 0) {
+        const kickers = ['Made for You', 'Top Playlist', 'Trending Mix', 'Curated Pick', 'Essential Hits', 'Daily Mix'];
+        homeHTML += `
+            <div class="home-section" style="margin-bottom: 30px; padding-left: 16px;">
+                <h2 style="font-size:22px; margin:0 0 12px; font-weight:700; letter-spacing:-0.45px;">Top Picks for You</h2>
+                <div class="scroll-row" style="display:flex; overflow-x:auto; gap:14px; scrollbar-width:none; padding:0 16px 6px 0;">
+                    ${_homeSaavnPlaylists.map((pl, i) => `
+                        <div class="home-card" onclick="openHomeSaavnPlaylist(${i})" style="min-width:236px; max-width:236px; flex-shrink:0; cursor:pointer;">
+                            <div style="font-size:12px; font-weight:500; color:rgba(235,235,245,0.58); margin-bottom:6px;">${kickers[i % kickers.length]}</div>
+                            <div style="position:relative; width:236px; height:302px; border-radius:16px; overflow:hidden; background:#1c1c1e; box-shadow:0 12px 30px rgba(0,0,0,0.55);">
+                                <img src="${pl.img || defaultImg}" loading="lazy" style="width:100%; height:100%; object-fit:cover; display:block;">
+                                <div style="position:absolute; inset:0; background:linear-gradient(180deg, rgba(0,0,0,0.06) 0%, rgba(0,0,0,0.18) 45%, rgba(0,0,0,0.9) 100%);"></div>
+                                <div style="position:absolute; left:14px; right:14px; bottom:14px;">
+                                    <div style="font-size:10.5px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:rgba(255,255,255,0.82); margin-bottom:3px;">Playlist</div>
+                                    <p style="margin:0; font-size:17px; font-weight:700; color:#fff; line-height:1.2; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">${pl.name}</p>
+                                    <span style="display:block; font-size:12.5px; color:rgba(255,255,255,0.72); margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${pl.sub}</span>
+                                </div>
+                            </div>
+                        </div>
+                    `).join('')}
+                </div>
+            </div>`;
+    }
+
+    // --- ROW 2: RECENTLY PLAYED ---
+    if (recentPlayed.length > 0) {
+        homeHTML += createHomeRow('Recently Played', recentPlayed, true);
+    }
+
+    // --- ROW 3+: LIVE JIOSAAVN TRENDING ROWS ---
+    window._homeSaavnFlat = [];
+    let flatOffset = 0;
+    _homeSaavnRows.forEach(row => {
+        if (!row.items || row.items.length === 0) return;
+        const start = flatOffset;
+        window._homeSaavnFlat.push(...row.items);
+        flatOffset += row.items.length;
+
+        homeHTML += `
+            <div class="home-section" style="margin-bottom: 30px; padding-left: 16px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; padding-right:16px; margin-bottom:12px;">
+                    <h2 style="font-size:22px; margin:0; font-weight:700; letter-spacing:-0.45px;">${row.title} <span style="color:#8e8e93; font-size:19px;">›</span></h2>
+                </div>
+                <div class="scroll-row" style="display:flex; overflow-x:auto; gap:14px; scrollbar-width:none; padding:0 16px 5px 0;">
+                    ${row.items.map((s, i) => `
+                        <div class="home-card" onclick="playHomeSaavnTrack(${start + i})" style="min-width:146px; max-width:146px; cursor:pointer; flex-shrink:0;">
+                            <img src="${s.img || defaultImg}" loading="lazy" style="width:146px; height:146px; border-radius:12px; object-fit:cover; box-shadow:0 8px 20px rgba(0,0,0,0.48); background:#1c1c1e;">
+                            <p style="margin:8px 0 2px; font-size:13.5px; font-weight:600; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.name}</p>
+                            <span style="display:block; font-size:12px; color:#8e8e93; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.artist}</span>
+                        </div>
+                    `).join('')}
+                </div>
+            </div>`;
+    });
+
+    // --- ROW 4: MADE FOR YOU ---
+    if (dailyMixIndices.length === 0) generateDailyMix();
+    homeHTML += createHomeRow('Made For You', dailyMixIndices, false);
+
+    // --- ROW 5+: USER PLAYLISTS ---
     const currentLib = JSON.parse(localStorage.getItem('userLibrary')) || userLibrary;
     if (currentLib.playlists) {
         Object.keys(currentLib.playlists).forEach(name => {
             const indices = currentLib.playlists[name];
-            // Sirf wahi playlist dikhao jisme gaane hon
-            if(indices && indices.length > 0) {
+            if (indices && indices.length > 0) {
                 homeHTML += createHomeRow(name, indices, false);
             }
         });
@@ -2660,27 +3646,34 @@ function renderHomeScreen() {
     container.innerHTML = homeHTML || `<p style="text-align:center; margin-top:50px; color:#444;">No Music Found</p>`;
 }
 
-// Home Row Generator
+function playHomeSaavnTrack(flatIdx) {
+    const s = window._homeSaavnFlat?.[flatIdx];
+    if (!s) return;
+    if (typeof playSelectedCloudSong === 'function') {
+        playSelectedCloudSong(s);
+    }
+}
+
+// Home Row Generator (Local Songs)
 function createHomeRow(title, indices, showSeeAll) {
     let row = `
-        <div class="home-section" style="margin-bottom: 35px; padding-left: 15px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; padding-right:15px; margin-bottom:12px;">
-                <h2 style="font-size:22px; margin:0; font-weight:700; letter-spacing:-0.5px;">${title}</h2>
+        <div class="home-section" style="margin-bottom: 30px; padding-left: 16px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; padding-right:16px; margin-bottom:12px;">
+                <h2 style="font-size:22px; margin:0; font-weight:700; letter-spacing:-0.45px;">${title}</h2>
                 ${showSeeAll ? `<span onclick="showFullRecentList()" style="color:#ff3b30; font-size:14px; font-weight:500; cursor:pointer;">See All</span>` : ''}
             </div>
-            <div class="scroll-row" style="display:flex; overflow-x:auto; gap:15px; scrollbar-width:none; padding-bottom:5px;">`;
+            <div class="scroll-row" style="display:flex; overflow-x:auto; gap:14px; scrollbar-width:none; padding:0 16px 5px 0;">`;
 
-        indices.forEach(entry => {
+    indices.forEach(entry => {
         const idx = resolveSongIndex(entry);
         const s = idx !== -1 ? playlist[idx] : null;
-        if(s) {
+        if (s) {
             row += `
-                <div class="home-card" onclick="loadSong(${idx});" style="min-width:145px; max-width:145px; cursor:pointer;">
-                    <img src="${s.img || defaultImg}" style="width:145px; height:145px; border-radius:12px; object-fit:cover; box-shadow:0 8px 20px rgba(0,0,0,0.5); background:#1c1c1e;">
-                                      <p style="margin:10px 0 2px; font-size:13px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.name}</p>
-                    <span style="display:block; font-size:11px; color:#8e8e93; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.artist}</span>
+                <div class="home-card" onclick="loadSong(${idx});" style="min-width:146px; max-width:146px; cursor:pointer; flex-shrink:0;">
+                    <img src="${s.img || defaultImg}" style="width:146px; height:146px; border-radius:12px; object-fit:cover; box-shadow:0 8px 20px rgba(0,0,0,0.48); background:#1c1c1e;">
+                    <p style="margin:8px 0 2px; font-size:13.5px; font-weight:600; color:#fff; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.name}</p>
+                    <span style="display:block; font-size:12px; color:#8e8e93; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${s.artist}</span>
                 </div>`;
-
         }
     });
 
@@ -2688,6 +3681,191 @@ function createHomeRow(title, indices, showSeeAll) {
     return row;
 }
 
+// Full-Page Adaptive Color Playlist Opener (for Top Picks JioSaavn Playlists)
+async function openHomeSaavnPlaylist(plIdx) {
+    const pl = _homeSaavnPlaylists[plIdx];
+    if (!pl) return;
+
+    const existing = document.getElementById('home-saavn-pl-page');
+    if (existing) existing.remove();
+
+    const page = document.createElement('div');
+    page.id = 'home-saavn-pl-page';
+    page.style.cssText = `
+        position: fixed; inset: 0; z-index: 19400;
+        background: #0d0d10; overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        padding-bottom: 165px;
+        transform: translateX(100%);
+        transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+    `;
+
+    page.innerHTML = `
+        <div id="hsp-bg" style="position:fixed; inset:0; z-index:0; pointer-events:none; background:linear-gradient(180deg, rgba(70,70,80,0.9) 0%, #09090b 88%); transition:background 0.4s ease;"></div>
+        <div style="position:relative; z-index:1; padding-top:max(14px, env(safe-area-inset-top));">
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:10px 18px;">
+                <button onclick="closeHomeSaavnPlaylist()" style="width:36px; height:36px; border-radius:50%; border:0.5px solid rgba(255,255,255,0.22); background:rgba(0,0,0,0.34); backdrop-filter:blur(16px); -webkit-backdrop-filter:blur(16px); color:#fff; font-size:20px; display:flex; align-items:center; justify-content:center; cursor:pointer;">‹</button>
+            </div>
+            <div style="display:flex; flex-direction:column; align-items:center; text-align:center; padding:10px 26px 22px;">
+                <img src="${pl.img || defaultImg}" style="width:235px; height:235px; border-radius:14px; object-fit:cover; box-shadow:0 20px 50px rgba(0,0,0,0.65); margin-bottom:18px;">
+                <h1 style="font-size:24px; font-weight:800; color:#fff; margin:0; letter-spacing:-0.5px;">${pl.name}</h1>
+                <p id="hsp-sub" style="color:rgba(255,255,255,0.72); margin-top:5px; font-size:14px; font-weight:500;">Loading tracks...</p>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; width:100%; margin-top:18px;">
+                    <button id="hsp-play-all" style="height:46px; border-radius:23px; border:none; background:#fff; color:#000; font-size:15px; font-weight:700; cursor:pointer;">▶ Play</button>
+                    <button id="hsp-shuffle" style="height:46px; border-radius:23px; border:0.5px solid rgba(255,255,255,0.2); background:rgba(255,255,255,0.16); color:#fff; font-size:15px; font-weight:600; cursor:pointer;">⇄ Shuffle</button>
+                </div>
+            </div>
+            <div id="hsp-tracks" style="padding:4px 18px 20px;">
+                <p style="text-align:center; padding:30px; color:rgba(255,255,255,0.6);">Fetching playlist songs...</p>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(page);
+    requestAnimationFrame(() => { page.style.transform = 'translateX(0)'; });
+
+    // Adaptive color spread across full background
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    im.onload = () => {
+        try {
+            const c = document.createElement('canvas');
+            c.width = 16; c.height = 16;
+            const ctx = c.getContext('2d');
+            ctx.drawImage(im, 0, 0, 16, 16);
+            const d = ctx.getImageData(2, 2, 12, 12).data;
+            let r = 0, g = 0, b = 0, n = 0;
+            for (let i = 0; i < d.length; i += 4) {
+                const lum = d[i]*0.3 + d[i+1]*0.59 + d[i+2]*0.11;
+                if (lum > 18 && lum < 235) { r += d[i]; g += d[i+1]; b += d[i+2]; n++; }
+            }
+            if (n > 0) {
+                r = Math.round(r/n); g = Math.round(g/n); b = Math.round(b/n);
+                const bg = document.getElementById('hsp-bg');
+                if (bg) bg.style.background = `radial-gradient(circle at 50% 18%, rgba(${r},${g},${b},0.92) 0%, rgba(${r},${g},${b},0.48) 42%, rgba(${Math.round(r*0.25)},${Math.round(g*0.25)},${Math.round(b*0.25)},0.85) 75%, #070709 100%)`;
+            }
+        } catch (e) {}
+    };
+    im.src = pl.img || defaultImg;
+
+    // 0. RAM Cache (0ms instant — jab tak app khula hai)
+    window._hspMemCache = window._hspMemCache || {};
+    const plCacheKey = `am_pl_tracks_${pl.id}`;
+    let tracks = window._hspMemCache[pl.id] || [];
+
+    // 1. Check localStorage if RAM cache is empty
+    if (tracks.length === 0) {
+        try {
+            const rawSaved = localStorage.getItem(plCacheKey);
+            if (rawSaved) {
+                const saved = JSON.parse(rawSaved);
+                if (Array.isArray(saved.tracks) && saved.tracks.length > 0 && (Date.now() - (saved.ts || 0)) < HOME_SAAVN_TTL_MS) {
+                    tracks = saved.tracks;
+                    window._hspMemCache[pl.id] = tracks;
+                }
+            }
+        } catch (e) {
+            console.warn('Playlist cache read error:', e);
+        }
+    }
+
+    console.log('HSP Cache Check:', pl.name, 'tracks found:', tracks.length);
+
+    // 2. Helper: Tracks ko screen par dikhao
+    const renderHspTracks = (list) => {
+        window._hspTracks = list;
+        const subEl = document.getElementById('hsp-sub');
+        const listEl = document.getElementById('hsp-tracks');
+        if (!subEl || !listEl) return;
+
+        if (!list.length) {
+            subEl.textContent = 'Could not load tracks';
+            listEl.innerHTML = '';
+            return;
+        }
+
+        window._activeHomePlName = pl.name;
+        window.playHspTrack = function(idx, shuffle = false) {
+            if (!window._hspTracks || !window._hspTracks.length) return;
+            window._activeSaavnQueue = shuffle
+                ? [...window._hspTracks].sort(() => Math.random() - 0.5)
+                : [...window._hspTracks];
+            window._activeSaavnQueueIdx = shuffle ? 0 : idx;
+            window._activeHomePlName = pl.name;
+
+            playerQueueMode = 'playlist';
+            localStorage.setItem('player_queue_mode', 'playlist');
+            if (typeof updatePlayerModeButtonUI === 'function' && typeof findPlayerModeButton === 'function') {
+                updatePlayerModeButtonUI(findPlayerModeButton());
+            }
+
+            playSelectedCloudSong(window._activeSaavnQueue[window._activeSaavnQueueIdx]);
+            if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+        };
+
+        subEl.textContent = `${list.length} Songs • JioSaavn 320k`;
+        listEl.innerHTML = list.map((t, i) => `
+            <div onclick="playHspTrack(${i}, false)" style="display:flex; align-items:center; gap:12px; padding:10px 0; border-bottom:0.5px solid rgba(255,255,255,0.12); cursor:pointer;">
+                <img src="${t.img || defaultImg}" loading="lazy" style="width:46px; height:46px; border-radius:8px; object-fit:cover; flex-shrink:0;">
+                <div style="flex:1; min-width:0;">
+                    <div style="font-size:15px; font-weight:500; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${t.name}</div>
+                    <div style="font-size:12.5px; color:rgba(255,255,255,0.65); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${t.artist}</div>
+                </div>
+                <span style="color:rgba(255,255,255,0.55); font-size:14px;">⋯</span>
+            </div>
+        `).join('');
+
+        document.getElementById('hsp-play-all').onclick = () => playHspTrack(0, false);
+        document.getElementById('hsp-shuffle').onclick = () => playHspTrack(0, true);
+    };
+
+    // 3. Agar cache mein tracks mil gaye toh TURANT render karo (zero loading text!)
+    if (tracks.length > 0) {
+        renderHspTracks(tracks);
+        return;
+    }
+
+    // 4. Warna fetch karke RAM + localStorage dono mein save karo
+    for (const base of HOME_PL_DETAIL_MIRRORS) {
+        try {
+            const j = await fetchJsonWithTimeout(`${base}?id=${encodeURIComponent(pl.id)}&limit=35`, 4500);
+            const songs = j?.data?.songs || j?.songs || [];
+            tracks = songs.map(parseSaavnSongItem).filter(s => s.url).map(t => ({
+                name: t.name,
+                artist: t.artist,
+                url: t.url,
+                img: t.img,
+                saavnId: t.saavnId,
+                isHybrid: true,
+                hybridSource: 'JioSaavn 320k'
+            }));
+            if (tracks.length > 0) {
+                window._hspMemCache[pl.id] = tracks;
+                try {
+                    localStorage.setItem(plCacheKey, JSON.stringify({ ts: Date.now(), tracks }));
+                } catch (err) {
+                    console.warn('localStorage FULL! Clearing old playlist caches...', err);
+                    Object.keys(localStorage)
+                        .filter(k => k.startsWith('am_pl_tracks_'))
+                        .forEach(k => localStorage.removeItem(k));
+                    try {
+                        localStorage.setItem(plCacheKey, JSON.stringify({ ts: Date.now(), tracks }));
+                    } catch (e2) {}
+                }
+                break;
+            }
+        } catch (e) {}
+    }
+
+    renderHspTracks(tracks);
+}
+
+
+function closeHomeSaavnPlaylist() {
+    const page = document.getElementById('home-saavn-pl-page');
+    if (!page) return;
+    page.style.transform = 'translateX(100%)';
+    setTimeout(() => page.remove(), 320);
+}
 
 // Full History View (See All)
 function showFullRecentList() {
@@ -2700,13 +3878,13 @@ function showFullRecentList() {
             </div>
             <div id="full-recent-list"></div>
         </div>`;
-    
+
     const listArea = document.getElementById('full-recent-list');
     recentPlayed.forEach(idx => {
         const s = playlist[idx];
-        if(s) {
+        if (s) {
             const div = document.createElement('div');
-            div.className = "song-item";
+            div.className = 'song-item';
             div.innerHTML = `
                 <div class="song-info-container" onclick="loadSong(${idx})">
                     <img src="${s.img || defaultImg}" style="width:50px; height:50px; border-radius:6px;">
@@ -2716,6 +3894,7 @@ function showFullRecentList() {
         }
     });
 }
+
 
 
 
@@ -3461,6 +4640,8 @@ function parseLRC(lrcContent) {
     const scroller = document.getElementById('lyrics-scroller');
     scroller.innerHTML = ''; 
 
+    if (typeof resetLyricsScrollState === 'function') resetLyricsScrollState();
+
     lines.forEach((line, index) => {
         // [00:12.34] Format ko pakadne ke liye regex
         const match = line.match(/\[(\d+):(\d+\.\d+)\](.*)/);
@@ -3912,6 +5093,75 @@ document.addEventListener('click', (e) => {
     }
 }, true);
 
+/* ===  MASTER PLAYLIST DETECTOR (Cloudflare + JioSaavn Cache) === */
+function detectSongPlaylistContext(song) {
+    if (!song) return null;
+    const songUrl = (song.url || '').trim();
+    const songName = (song.name || '').toLowerCase().trim();
+    const songKey = typeof getSongKey === 'function' ? getSongKey(song) : '';
+
+    const isSameSong = (cand) => {
+        if (!cand) return false;
+        if (songUrl && cand.url && songUrl === cand.url) return true;
+        if (song.driveId && cand.driveId && song.driveId === cand.driveId) return true;
+        if (song.saavnId && cand.saavnId && song.saavnId === cand.saavnId) return true;
+        const cName = (cand.name || '').toLowerCase().trim();
+        return songName && cName && songName === cName;
+    };
+
+    // 1. Pehle Cloudflare / User Library Playlists check karo
+    if (typeof userLibrary !== 'undefined' && userLibrary.playlists) {
+        for (const plName of Object.keys(userLibrary.playlists)) {
+            const entries = userLibrary.playlists[plName] || [];
+            const indices = entries
+                .map(e => resolveSongIndex(e))
+                .filter(idx => idx !== -1 && playlist[idx]);
+
+            const matchIdx = indices.find(idx => {
+                const pSong = playlist[idx];
+                return isSameSong(pSong) || (songKey && getSongKey(pSong) === songKey);
+            });
+
+            if (matchIdx !== undefined) {
+                return {
+                    type: 'local',
+                    name: plName,
+                    indices,
+                    currentPos: indices.indexOf(matchIdx)
+                };
+            }
+        }
+    }
+
+    // 2. Ab JioSaavn Home Playlists (RAM + localStorage cache) check karo
+    const plList = Array.isArray(_homeSaavnPlaylists) ? _homeSaavnPlaylists : [];
+    for (const pl of plList) {
+        if (!pl || !pl.id) continue;
+        let tracks = (window._hspMemCache && window._hspMemCache[pl.id]) || [];
+
+        if (!tracks.length) {
+            try {
+                const saved = JSON.parse(localStorage.getItem(`am_pl_tracks_${pl.id}`) || 'null');
+                if (saved && Array.isArray(saved.tracks)) tracks = saved.tracks;
+            } catch (e) {}
+        }
+
+        const matchPos = tracks.findIndex(t => isSameSong(t));
+        if (matchPos !== -1) {
+            return {
+                type: 'saavn',
+                id: pl.id,
+                name: pl.name,
+                tracks,
+                currentPos: matchPos
+            };
+        }
+    }
+
+    return null; // Kisi bhi playlist mein nahi mila!
+}
+
+
 function getActivePlaylistIndices() {
     if (typeof userLibrary === 'undefined' || !userLibrary.playlists) return [];
 
@@ -3939,20 +5189,36 @@ function getActivePlaylistIndices() {
     return [];
 }
 
-window.nextSong = function() {
+window.nextSong = async function() {
     if (playerQueueMode === 'smart' && playlist.length > 0) {
-        currentIndex = SongMindEngine.getNextSmartIndex(currentIndex, playlist);
-        loadSong(currentIndex);
-        if (audio) audio.play();
-        if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
+        const played = await playNextFromYouTubeBrain();
+        if (played) return;
+    }
+
+    if (playerQueueMode === 'artist' && Array.isArray(window._activeArtistQueue) && window._activeArtistQueue.length > 0) {
+        const curr = getCurrentlyPlayingSong();
+        const curIdx = curr ? window._activeArtistQueue.findIndex(s => s && s.url === curr.url) : -1;
+        const nextPos = ((curIdx !== -1 ? curIdx : (window._activeArtistQueueIdx || 0)) + 1) % window._activeArtistQueue.length;
+        window._activeArtistQueueIdx = nextPos;
+        playSelectedCloudSong(window._activeArtistQueue[nextPos]);
+        if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
         return;
     }
 
     if (playerQueueMode === 'playlist') {
+
+        if (Array.isArray(window._activeSaavnQueue) && window._activeSaavnQueue.length > 0 && window.__tempPlayingSong) {
+            const curIdx = window._activeSaavnQueue.findIndex(s => s && s.url === window.__tempPlayingSong.url);
+            const nextPos = ((curIdx !== -1 ? curIdx : (window._activeSaavnQueueIdx || 0)) + 1) % window._activeSaavnQueue.length;
+            window._activeSaavnQueueIdx = nextPos;
+            playSelectedCloudSong(window._activeSaavnQueue[nextPos]);
+            if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+            return;
+        }
+
         const plIndices = getActivePlaylistIndices();
         if (plIndices.length > 0) {
             playlistPlayedTracker.add(currentIndex);
-
             const unplayedPool = plIndices.filter(idx => !playlistPlayedTracker.has(idx));
 
             if (unplayedPool.length === 0) {
@@ -3967,7 +5233,6 @@ window.nextSong = function() {
                 }
             } else {
                 let nextIdx = -1;
-
                 if (isPlaylistShuffled) {
                     nextIdx = unplayedPool[Math.floor(Math.random() * unplayedPool.length)];
                 } else {
@@ -4003,7 +5268,18 @@ window.nextSong = function() {
 };
 
 window.prevSong = function() {
-    if (playerQueueMode === 'playlist') {
+       if (playerQueueMode === 'artist' && Array.isArray(window._activeArtistQueue) && window._activeArtistQueue.length > 0) {
+        const curr = getCurrentlyPlayingSong();
+        const curIdx = curr ? window._activeArtistQueue.findIndex(s => s && s.url === curr.url) : -1;
+        const pos = curIdx !== -1 ? curIdx : (window._activeArtistQueueIdx || 0);
+        const prevPos = (pos <= 0) ? window._activeArtistQueue.length - 1 : pos - 1;
+        window._activeArtistQueueIdx = prevPos;
+        playSelectedCloudSong(window._activeArtistQueue[prevPos]);
+        if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+        return;
+    }
+
+ if (playerQueueMode === 'playlist') {
         const plIndices = getActivePlaylistIndices();
         if (plIndices.length > 0) {
             if (isPlaylistShuffled && playlistShuffleHistory.length > 1) {
@@ -4032,57 +5308,30 @@ window.prevSong = function() {
     }
 };
 
-
-window.prevSong = function() {
-    if (playerQueueMode === 'playlist') {
-        const plIndices = getActivePlaylistIndices();
-        if (plIndices.length > 0) {
-            const pos = plIndices.indexOf(currentIndex);
-            const prevPos = (pos <= 0) ? plIndices.length - 1 : pos - 1;
-            currentIndex = plIndices[prevPos];
-            playlistPlayedTracker.add(currentIndex);
-            loadSong(currentIndex);
-            if (audio) audio.play();
-            if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
-            return;
-        }
-    }
-    if (playlist.length > 0) {
-        currentIndex = (currentIndex - 1 + playlist.length) % playlist.length;
-        loadSong(currentIndex);
-        if (audio) audio.play();
-        if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
-    }
-};
-
 function findPlayerModeButton() {
     const prevEl = document.querySelector('[onclick*="prevSong"], .fa-step-backward, .fa-backward-step');
     if (prevEl) {
         const prevBtn = prevEl.closest('button, div[onclick]') || prevEl;
         const leftBtn = prevBtn ? prevBtn.previousElementSibling : null;
-        if (leftBtn && !leftBtn.closest('#library-screen')) {
+        if (leftBtn && !leftBtn.closest('#library-screen') && leftBtn.id !== 'am-bottom-queue-btn') {
             return leftBtn;
         }
     }
-
     const byId = document.getElementById('shuffle-btn') || document.getElementById('mode-btn');
     if (byId && !byId.closest('#library-screen')) return byId;
-
     return null;
 }
 
 function updatePlayerModeButtonUI(btn) {
     if (!btn) return;
     const icon = btn.tagName === 'I' ? btn : btn.querySelector('i');
-        if (playerQueueMode === 'smart') {
-        btn.style.color = '#1DB954';
+    if (playerQueueMode === 'smart') {
+        btn.style.color = '#ff3b30';
         if (icon) {
-            icon.className = 'fas fa-random';
-            icon.style.color = '#1DB954';
+            icon.className = 'fas fa-infinity';
+            icon.style.color = '#ff3b30';
         }
-    } else 
-
-    if (playerQueueMode === 'playlist') {
+    } else if (playerQueueMode === 'playlist') {
         btn.style.color = '#ff3b30';
         if (icon) {
             icon.className = 'fas fa-list-ul';
@@ -4095,6 +5344,11 @@ function updatePlayerModeButtonUI(btn) {
             icon.style.color = '#ffffff';
         }
     }
+
+    const infBadge = document.getElementById('am-queue-infinity-badge');
+    if (infBadge) {
+        infBadge.style.display = playerQueueMode === 'smart' ? 'inline-block' : 'none';
+    }
 }
 
 function setPlayerQueueMode(mode) {
@@ -4104,22 +5358,60 @@ function setPlayerQueueMode(mode) {
 
     const btn = findPlayerModeButton();
     updatePlayerModeButtonUI(btn);
-        if (mode === 'smart') {
-        SongMindEngine.resetHistory(currentIndex);
-        if (typeof showTempMessage === 'function') showTempMessage(` Smart Shuffle: AI Mood & Vibe`);
-    } else 
-    if (mode === 'playlist') {
-        resetPlaylistCycle(true);
-        const plIndices = getActivePlaylistIndices();
-        if (plIndices.length > 0 && activeLockedPlaylist) {
-            if (typeof showTempMessage === 'function') showTempMessage(` Playlist: ${activeLockedPlaylist} (${plIndices.length} songs)`);
-        } else {
-            if (typeof showTempMessage === 'function') showTempMessage(` Song not in any playlist`);
+
+    if (mode === 'smart') {
+        const activeSong = getCurrentlyPlayingSong();
+        if (activeSong) {
+            ytUpNextQueue = [];
+            saveLockedSmartQueue();
+            fetchYouTubeBrainSuggestions(activeSong, false);
         }
+        if (typeof showTempMessage === 'function') showTempMessage(` Smart Shuffle: AutoPlaying similar music`);
+
+    } else if (mode === 'playlist') {
+        const activeSong = getCurrentlyPlayingSong();
+        const ctx = detectSongPlaylistContext(activeSong);
+
+        if (!ctx) {
+            // Kisi playlist mein nahi hai — Straight mode par hi rakho
+            playerQueueMode = 'straight';
+            localStorage.setItem('player_queue_mode', 'straight');
+            updatePlayerModeButtonUI(findPlayerModeButton());
+            if (typeof showTempMessage === 'function') showTempMessage(` Not in any playlist`);
+            if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+            return;
+        }
+
+        if (ctx.type === 'saavn') {
+            window._activeSaavnQueue = [...ctx.tracks];
+            window._activeSaavnQueueIdx = ctx.currentPos;
+            window._activeHomePlName = ctx.name;
+            if (typeof showTempMessage === 'function') showTempMessage(` Playlist: ${ctx.name} (${ctx.tracks.length} songs)`);
+        } else {
+            window._activeSaavnQueue = null;
+            activeLockedPlaylist = ctx.name;
+            localStorage.setItem('active_locked_playlist', ctx.name);
+            resetPlaylistCycle(true);
+            if (typeof showTempMessage === 'function') showTempMessage(` Playlist: ${ctx.name} (${ctx.indices.length} songs)`);
+        }
+
+    } else if (mode === 'artist') {
+        if (!Array.isArray(window._activeArtistQueue) || window._activeArtistQueue.length === 0) {
+            playerQueueMode = 'straight';
+            localStorage.setItem('player_queue_mode', 'straight');
+            updatePlayerModeButtonUI(findPlayerModeButton());
+            if (typeof showTempMessage === 'function') showTempMessage(` No active artist queue`);
+            if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+            return;
+        }
+        if (typeof showTempMessage === 'function') showTempMessage(` Artist: ${window._activeArtistName || 'Artist'} (${window._activeArtistQueue.length} songs)`);
+
     } else {
         playlistPlayedTracker.clear();
         if (typeof showTempMessage === 'function') showTempMessage(` Straight Mode`);
     }
+
+    if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
 }
 
 function closePlayerModePopup() {
@@ -4150,13 +5442,11 @@ function openPlayerModePopup(btn) {
         position: fixed;
         bottom: ${bottomPos}px;
         left: ${leftPos}px;
-        width: 190px;
-        background: linear-gradient(145deg, rgba(255,255,255,0.14) 0%, rgba(255,255,255,0.04) 100%);
+        width: 195px;
+        background: linear-gradient(145deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.05) 100%);
         backdrop-filter: blur(22px) saturate(185%);
         -webkit-backdrop-filter: blur(22px) saturate(185%);
         border: 1px solid rgba(255,255,255,0.28);
-        border-bottom-color: rgba(255,255,255,0.1);
-        border-right-color: rgba(255,255,255,0.1);
         border-radius: 22px;
         box-shadow: 0 20px 45px rgba(0,0,0,0.65), inset 0 1px 1px rgba(255,255,255,0.35);
         z-index: 2147483647;
@@ -4169,28 +5459,29 @@ function openPlayerModePopup(btn) {
 
     const isStraight = playerQueueMode === 'straight';
     const isPlaylist = playerQueueMode === 'playlist';
-const isSmart = playerQueueMode === 'smart';
+    const isSmart = playerQueueMode === 'smart';
+
     popup.innerHTML = `
-        <div id="mode-opt-straight" style="padding: 15px 18px; display: flex; align-items: center; justify-content: space-between; color: white; font-size: 15px; font-weight: ${isStraight ? '700' : '500'}; cursor: pointer; border-bottom: 0.5px solid rgba(255,255,255,0.16);">
+        <div id="mode-opt-straight" style="padding: 14px 18px; display: flex; align-items: center; justify-content: space-between; color: white; font-size: 14.5px; font-weight: ${isStraight ? '700' : '500'}; cursor: pointer; border-bottom: 0.5px solid rgba(255,255,255,0.16);">
             <div style="display: flex; align-items: center; gap: 10px;">
                 <i class="fas fa-long-arrow-alt-right" style="width: 16px; color: rgba(255,255,255,0.9);"></i>
                 <span>Straight</span>
             </div>
             ${isStraight ? '<i class="fas fa-check" style="color: #ff3b30; font-size: 14px;"></i>' : ''}
         </div>
-        <div id="mode-opt-playlist" style="padding: 15px 18px; display: flex; align-items: center; justify-content: space-between; color: white; font-size: 15px; font-weight: ${isPlaylist ? '700' : '500'}; cursor: pointer;">
+        <div id="mode-opt-playlist" style="padding: 14px 18px; display: flex; align-items: center; justify-content: space-between; color: white; font-size: 14.5px; font-weight: ${isPlaylist ? '700' : '500'}; cursor: pointer;">
             <div style="display: flex; align-items: center; gap: 10px;">
                 <i class="fas fa-list-ul" style="width: 16px; color: rgba(255,255,255,0.9);"></i>
                 <span>Playlist</span>
             </div>
             ${isPlaylist ? '<i class="fas fa-check" style="color: #ff3b30; font-size: 14px;"></i>' : ''}
         </div>
-                <div id="mode-opt-smart" style="padding: 14px 18px; display: flex; align-items: center; justify-content: space-between; color: white; font-size: 14.5px; font-weight: ${isSmart ? '700' : '500'}; cursor: pointer; border-top: 0.5px solid rgba(255,255,255,0.16);">
+        <div id="mode-opt-smart" style="padding: 14px 18px; display: flex; align-items: center; justify-content: space-between; color: white; font-size: 14.5px; font-weight: ${isSmart ? '700' : '500'}; cursor: pointer; border-top: 0.5px solid rgba(255,255,255,0.16);">
             <div style="display: flex; align-items: center; gap: 10px;">
-                <i class="fas fa-random" style="width: 16px; color: #1DB954;"></i>
+                <i class="fas fa-infinity" style="width: 16px; color: #ff3b30;"></i>
                 <span>Smart Shuffle</span>
             </div>
-            ${isSmart ? '<i class="fas fa-check" style="color: #1DB954; font-size: 14px;"></i>' : ''}
+            ${isSmart ? '<i class="fas fa-check" style="color: #ff3b30; font-size: 14px;"></i>' : ''}
         </div>
     `;
 
@@ -4205,6 +5496,437 @@ const isSmart = playerQueueMode === 'smart';
     document.getElementById('mode-opt-playlist').onclick = () => setPlayerQueueMode('playlist');
     document.getElementById('mode-opt-smart').onclick = () => setPlayerQueueMode('smart');
 }
+
+/* ============================================================================
+    APPLE MUSIC BOTTOM-RIGHT QUEUE ICON & "CONTINUE PLAYING" SHEET
+   ============================================================================ */
+function ensureAppleBottomQueueButton() {
+    const pScreen = document.getElementById('player-screen');
+    if (!pScreen || document.getElementById('am-bottom-queue-btn')) return;
+
+    const btn = document.createElement('div');
+    btn.id = 'am-bottom-queue-btn';
+    btn.onclick = (e) => {
+        e.stopPropagation();
+        toggleAppleQueueDrawer();
+    };
+    btn.style.cssText = `
+        position: absolute;
+        bottom: calc(env(safe-area-inset-bottom, 16px) + 18px);
+        right: 26px;
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: rgba(255,255,255,0.85);
+        cursor: pointer;
+        z-index: 90;
+    `;
+    btn.innerHTML = `
+        <div style="position: relative; display: flex; align-items: center; justify-content: center;">
+            <i class="fas fa-list-ul" style="font-size: 19px;"></i>
+            <span id="am-queue-infinity-badge" style="display: ${playerQueueMode === 'smart' ? 'inline-block' : 'none'}; position: absolute; top: -8px; right: -10px; font-size: 11px; font-weight: 800; color: #ffffff;">∞</span>
+        </div>
+    `;
+    pScreen.appendChild(btn);
+}
+
+function toggleAppleQueueDrawer() {
+    let drawer = document.getElementById('am-queue-drawer');
+    if (drawer && drawer.dataset.open === 'true') {
+        closeAppleQueueDrawer();
+        return;
+    }
+    openAppleQueueDrawer();
+}
+
+function openAppleQueueDrawer() {
+    let drawer = document.getElementById('am-queue-drawer');
+    if (!drawer) {
+        drawer = document.createElement('div');
+        drawer.id = 'am-queue-drawer';
+        drawer.onclick = (e) => e.stopPropagation();
+        const pScreen = document.getElementById('player-screen') || document.body;
+        pScreen.appendChild(drawer);
+    }
+
+    const activeSongForQueue = getCurrentlyPlayingSong();
+    if (playerQueueMode === 'smart' && ytUpNextQueue.length === 0 && !ytUpNextLoading && activeSongForQueue) {
+        window.__smartQueueLocked = false;
+        fetchYouTubeBrainSuggestions(activeSongForQueue, false);
+    }
+
+
+
+    drawer.dataset.open = 'true';
+    drawer.style.cssText = `
+        position: fixed;
+        inset: 0;
+        background: rgba(18, 18, 22, 0.88);
+        backdrop-filter: blur(38px) saturate(190%);
+        -webkit-backdrop-filter: blur(38px) saturate(190%);
+        z-index: 2147483646;
+        display: flex;
+        flex-direction: column;
+        padding: calc(env(safe-area-inset-top, 16px) + 14px) 22px calc(env(safe-area-inset-bottom, 16px) + 22px) 22px;
+        color: white;
+        opacity: 0;
+        transform: translateY(24px);
+        transition: opacity 0.28s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+    `;
+
+    renderAppleQueueDrawer();
+
+    requestAnimationFrame(() => {
+        drawer.style.opacity = '1';
+        drawer.style.transform = 'translateY(0)';
+    });
+}
+
+function closeAppleQueueDrawer() {
+    const drawer = document.getElementById('am-queue-drawer');
+    if (!drawer) return;
+    drawer.dataset.open = 'false';
+    drawer.style.opacity = '0';
+    drawer.style.transform = 'translateY(24px)';
+    setTimeout(() => drawer.remove(), 260);
+}
+
+async function playQueueDrawerItem(type, index) {
+    if (type === 'yt') {
+        const item = ytUpNextQueue[index];
+        if (!item) return;
+        ytUpNextQueue.splice(index, 1);
+        saveLockedSmartQueue();
+
+        if (typeof showTempMessage === 'function') showTempMessage(` Playing: ${item.title}`);
+        const picked = item.resolvedTrack
+            || (await searchJioSaavnTracks(item.query, 3))[0]
+            || (await searchAudiusTracks(item.query, 2))[0];
+        if (picked) {
+            const existingIdx = playlist.findIndex(p => p && p.url === picked.url);
+            window.__playingFromSmartQueue = true;
+
+            if (existingIdx !== -1) {
+                window.__tempPlayingSong = null;
+                currentIndex = existingIdx;
+                loadSong(currentIndex);
+            } else {
+                // Library mein add mat karo — temporarily bajao!
+                window.__tempPlayingSong = picked;
+                playTemporaryOutsideSong(picked);
+            }
+            renderAppleQueueDrawer();
+        }
+    } else if (type === 'lib') {
+        window.__tempPlayingSong = null;
+        currentIndex = index;
+        window.__playingFromSmartQueue = true;
+        loadSong(currentIndex);
+        renderAppleQueueDrawer();
+    }
+}
+
+
+function renderAppleQueueDrawer() {
+    const drawer = document.getElementById('am-queue-drawer');
+    if (!drawer || drawer.dataset.open !== 'true') return;
+
+    const curr = window.__tempPlayingSong || playlist[currentIndex] || { name: 'Not Playing', artist: '', img: defaultImg };
+
+    const plContext = detectSongPlaylistContext(curr);
+    const hasPlaylist = !!plContext;
+
+    const isInArtistQueue = Array.isArray(window._activeArtistQueue) && window._activeArtistQueue.some(s =>
+        s && ((curr.url && s.url === curr.url) || (curr.name && s.name && s.name.toLowerCase() === curr.name.toLowerCase()))
+    );
+    const hasArtistQueue = isInArtistQueue;
+    const isSmart = playerQueueMode === 'smart';
+    const isPlaylist = playerQueueMode === 'playlist' && hasPlaylist;
+    const isArtist = playerQueueMode === 'artist' && hasArtistQueue;
+
+    // Agar current gaana purane artist ka nahi hai, toh auto Straight mode par shift kar do
+    if (playerQueueMode === 'artist' && !hasArtistQueue) {
+        playerQueueMode = 'straight';
+        localStorage.setItem('player_queue_mode', 'straight');
+        if (typeof updatePlayerModeButtonUI === 'function' && typeof findPlayerModeButton === 'function') {
+            updatePlayerModeButtonUI(findPlayerModeButton());
+        }
+    }
+
+
+
+
+    let upcomingHTML = '';
+    if (isSmart) {
+        if (ytUpNextQueue.length === 0) {
+            upcomingHTML = `<div style="padding: 40px 10px; text-align: center; color: rgba(255,255,255,0.5); font-size: 14px;"> Smart Shuffle is finding similar songs...</div>`;
+        } else {
+    
+            upcomingHTML = ytUpNextQueue.map((item, idx) => `
+                <div class="am-q-row" data-q-type="yt" data-q-idx="${idx}" onclick="playQueueDrawerItem('yt', ${idx})" style="display: flex; align-items: center; justify-content: space-between; padding: 9px 0; border-bottom: 0.5px solid rgba(255,255,255,0.08); cursor: pointer; touch-action: pan-y;">
+                    <div style="display: flex; align-items: center; gap: 13px; min-width: 0; flex: 1;">
+                        <img src="${item.img || defaultImg}" style="width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #222;">
+                        <div style="min-width: 0; flex: 1;">
+                            <div style="font-size: 15px; font-weight: 600; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${item.title}</div>
+                            <div style="font-size: 13px; color: rgba(255,255,255,0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;">${item.artist || 'Smart Shuffle • JioSaavn'}</div>
+                        </div>
+                    </div>
+                    <i class="fas fa-bars am-q-handle" onclick="event.stopPropagation()" style="color: rgba(255,255,255,0.45); font-size: 16px; padding: 12px 6px 12px 14px; touch-action: none; cursor: grab;"></i>
+                </div>
+            `).join('');
+        }
+
+    } else if (isArtist) {
+        const curIdx = window._activeArtistQueue.findIndex(s => s && s.url === curr.url);
+        const startPos = curIdx !== -1 ? curIdx : (window._activeArtistQueueIdx || 0);
+        const upcoming = [];
+        for (let step = 1; step < window._activeArtistQueue.length; step++) {
+            const idx = (startPos + step) % window._activeArtistQueue.length;
+            upcoming.push({ song: window._activeArtistQueue[idx], idx });
+        }
+
+        upcomingHTML = upcoming.map(({ song, idx }) => `
+            <div onclick="window._activeArtistQueueIdx=${idx}; playSelectedCloudSong(window._activeArtistQueue[${idx}]); renderAppleQueueDrawer();" style="display: flex; align-items: center; justify-content: space-between; padding: 9px 0; border-bottom: 0.5px solid rgba(255,255,255,0.08); cursor: pointer;">
+                <div style="display: flex; align-items: center; gap: 13px; min-width: 0; flex: 1;">
+                    <img src="${song.img || defaultImg}" style="width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #222;">
+                    <div style="min-width: 0; flex: 1;">
+                        <div style="font-size: 15px; font-weight: 600; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${song.name}</div>
+                        <div style="font-size: 13px; color: rgba(255,255,255,0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;">${song.artist}</div>
+                    </div>
+                </div>
+                <i class="fas fa-bars" style="color: rgba(255,255,255,0.3); font-size: 14px; padding-left: 12px;"></i>
+            </div>
+        `).join('');
+
+    } else if (isPlaylist && plContext && plContext.type === 'saavn') {
+        // Auto-sync active JioSaavn queue taaki detected playlist ke saare gaane dikhein
+        window._activeSaavnQueue = [...plContext.tracks];
+        window._activeHomePlName = plContext.name;
+        const startPos = plContext.currentPos !== -1 ? plContext.currentPos : 0;
+        const upcoming = [];
+        for (let step = 1; step < plContext.tracks.length; step++) {
+            const idx = (startPos + step) % plContext.tracks.length;
+            upcoming.push({ song: plContext.tracks[idx], idx });
+        }
+
+        upcomingHTML = upcoming.map(({ song, idx }) => `
+            <div onclick="window._activeSaavnQueueIdx=${idx}; playSelectedCloudSong(window._activeSaavnQueue[${idx}]); renderAppleQueueDrawer();" style="display: flex; align-items: center; justify-content: space-between; padding: 9px 0; border-bottom: 0.5px solid rgba(255,255,255,0.08); cursor: pointer;">
+                <div style="display: flex; align-items: center; gap: 13px; min-width: 0; flex: 1;">
+                    <img src="${song.img || defaultImg}" style="width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #222;">
+                    <div style="min-width: 0; flex: 1;">
+                        <div style="font-size: 15px; font-weight: 600; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${song.name}</div>
+                        <div style="font-size: 13px; color: rgba(255,255,255,0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;">${song.artist}</div>
+                    </div>
+                </div>
+                <i class="fas fa-bars" style="color: rgba(255,255,255,0.3); font-size: 14px; padding-left: 12px;"></i>
+            </div>
+        `).join('');
+
+
+    } else {
+        let nextIndices = [];
+        if (isPlaylist) {
+
+            const plIndices = getActivePlaylistIndices();
+            const pos = plIndices.indexOf(currentIndex);
+            if (pos !== -1) {
+                for (let step = 1; step < plIndices.length; step++) {
+                    nextIndices.push(plIndices[(pos + step) % plIndices.length]);
+                }
+            }
+        } else {
+            for (let step = 1; step <= Math.min(12, playlist.length - 1); step++) {
+                nextIndices.push((currentIndex + step) % playlist.length);
+            }
+        }
+
+        upcomingHTML = nextIndices.slice(0, 12).map(idx => {
+            const s = playlist[idx];
+            if (!s) return '';
+            return `
+                <div onclick="playQueueDrawerItem('lib', ${idx})" style="display: flex; align-items: center; justify-content: space-between; padding: 9px 0; border-bottom: 0.5px solid rgba(255,255,255,0.08); cursor: pointer;">
+                    <div style="display: flex; align-items: center; gap: 13px; min-width: 0; flex: 1;">
+                        <img src="${s.img || defaultImg}" style="width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: #222;">
+                        <div style="min-width: 0; flex: 1;">
+                            <div style="font-size: 15px; font-weight: 600; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${s.name}</div>
+                            <div style="font-size: 13px; color: rgba(255,255,255,0.6); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;">${s.artist}</div>
+                        </div>
+                    </div>
+                    <i class="fas fa-bars" style="color: rgba(255,255,255,0.3); font-size: 14px; padding-left: 12px;"></i>
+                </div>
+            `;
+        }).join('');
+    }
+
+    const subtitle = isSmart
+        ? 'AutoPlaying similar music'
+        : isArtist
+            ? `Playing from ${window._activeArtistName || 'Artist'}`
+            : (isPlaylist && plContext
+                ? `Playing from ${plContext.name}`
+                : 'Playing from Library');
+
+
+
+    drawer.innerHTML = `
+        <!-- Top Grabber Bar -->
+        <div onclick="closeAppleQueueDrawer()" style="width: 40px; height: 5px; border-radius: 99px; background: rgba(255,255,255,0.35); margin: 0 auto 18px auto; cursor: pointer;"></div>
+
+        <!-- Mini Now Playing Header (Apple Music Style) -->
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px;">
+            <div style="display: flex; align-items: center; gap: 13px; min-width: 0; flex: 1;">
+                <img src="${curr.img || defaultImg}" style="width: 56px; height: 56px; border-radius: 10px; object-fit: cover; box-shadow: 0 8px 20px rgba(0,0,0,0.45); flex-shrink: 0;">
+                <div style="min-width: 0; flex: 1;">
+                    <div style="font-size: 16px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${curr.name}</div>
+                    <div style="font-size: 14px; color: rgba(255,255,255,0.68); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px;">${curr.artist}</div>
+                </div>
+            </div>
+            <button onclick="closeAppleQueueDrawer()" style="width: 34px; height: 34px; border-radius: 50%; border: none; background: rgba(255,255,255,0.14); color: white; display: flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0;">
+                <i class="fas fa-times" style="font-size: 14px;"></i>
+            </button>
+        </div>
+
+        <!-- Apple Music Mode Pills Row (Straight / Playlist / Smart / Artist) -->
+        <div style="display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 20px;">
+            <button onclick="setPlayerQueueMode('straight')" style="height: 36px; border-radius: 18px; border: none; background: ${playerQueueMode === 'straight' ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.12)'}; color: ${playerQueueMode === 'straight' ? '#111' : '#fff'}; font-size: 12px; font-weight: 700; cursor: pointer;">
+                Straight
+            </button>
+            <button ${hasPlaylist ? `onclick="setPlayerQueueMode('playlist')"` : 'disabled'} style="height: 36px; border-radius: 18px; border: none; background: ${isPlaylist ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.12)'}; color: ${isPlaylist ? '#111' : '#fff'}; font-size: 12px; font-weight: 700; cursor: ${hasPlaylist ? 'pointer' : 'not-allowed'}; opacity: ${hasPlaylist ? '1' : '0.32'}; pointer-events: ${hasPlaylist ? 'auto' : 'none'};">
+                Playlist
+            </button>
+            <button onclick="setPlayerQueueMode('smart')" style="height: 36px; border-radius: 18px; border: none; background: ${isSmart ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.12)'}; color: ${isSmart ? '#111' : '#fff'}; font-size: 12px; font-weight: 800; display: flex; align-items: center; justify-content: center; gap: 3px; cursor: pointer;">
+                <span>∞</span><span>Smart</span>
+            </button>
+            <button ${hasArtistQueue ? `onclick="setPlayerQueueMode('artist')"` : 'disabled'} style="height: 36px; border-radius: 18px; border: none; background: ${isArtist ? 'rgba(255,255,255,0.88)' : 'rgba(255,255,255,0.12)'}; color: ${isArtist ? '#111' : '#fff'}; font-size: 12px; font-weight: 700; cursor: ${hasArtistQueue ? 'pointer' : 'not-allowed'}; opacity: ${hasArtistQueue ? '1' : '0.32'}; pointer-events: ${hasArtistQueue ? 'auto' : 'none'};">
+                Artist
+            </button>
+        </div>
+
+
+        <!-- Continue Playing Heading -->
+        <div style="margin-bottom: 8px;">
+            <div style="font-size: 17px; font-weight: 700; color: #ffffff;">Continue Playing</div>
+            <div style="font-size: 13px; color: rgba(255,255,255,0.6); margin-top: 2px;">${subtitle}</div>
+        </div>
+
+        <!-- Scrollable Up Next Track List -->
+        <div style="flex: 1; overflow-y: auto; padding-bottom: 20px;">
+            ${upcomingHTML}
+        </div>
+    `;
+
+    initQueueDragReorder(drawer);
+
+}
+
+function initQueueDragReorder(drawer) {
+    const handles = drawer.querySelectorAll('.am-q-handle');
+    handles.forEach((handle) => {
+        handle.addEventListener('touchstart', (e) => {
+            const row = handle.closest('.am-q-row');
+            if (!row || row.dataset.qType !== 'yt') return;
+            e.stopPropagation();
+
+            const listParent = row.parentElement;
+            const rows = Array.from(listParent.querySelectorAll('.am-q-row'));
+            const fromIdx = parseInt(row.dataset.qIdx, 10);
+            const rowHeight = row.getBoundingClientRect().height || 66;
+            const startY = e.touches[0].clientY;
+            let currentTargetIdx = fromIdx;
+
+            // Baaki rows par smooth transition lagao
+            rows.forEach((r) => {
+                if (r !== row) {
+                    r.style.transition = 'transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1)';
+                }
+            });
+
+            row.style.transition = 'none';
+            row.style.opacity = '0.92';
+            row.style.background = 'rgba(255,255,255,0.12)';
+            row.style.borderRadius = '12px';
+            row.style.position = 'relative';
+            row.style.zIndex = '20';
+            row.style.boxShadow = '0 10px 26px rgba(0,0,0,0.5)';
+
+            const onMove = (ev) => {
+                ev.preventDefault();
+                const dy = ev.touches[0].clientY - startY;
+                row.style.transform = `translate3d(0, ${dy}px, 0) scale(1.02)`;
+
+                // Calculate exact target slot
+                const shifted = Math.round(dy / rowHeight);
+                currentTargetIdx = Math.max(0, Math.min(rows.length - 1, fromIdx + shifted));
+
+                // Baaki gaano ko live upar/neeche slide karke jagah banao
+                rows.forEach((r, i) => {
+                    if (r === row) return;
+                    let shiftY = 0;
+                    if (fromIdx < currentTargetIdx && i > fromIdx && i <= currentTargetIdx) {
+                        shiftY = -rowHeight; // Neeche drag kar rahe ho -> beech wale upar slide honge
+                    } else if (fromIdx > currentTargetIdx && i >= currentTargetIdx && i < fromIdx) {
+                        shiftY = rowHeight; // Upar drag kar rahe ho -> beech wale neeche slide honge
+                    }
+                    r.style.transform = shiftY ? `translate3d(0, ${shiftY}px, 0)` : 'translate3d(0, 0, 0)';
+                });
+            };
+
+            const onEnd = () => {
+                document.removeEventListener('touchmove', onMove);
+                document.removeEventListener('touchend', onEnd);
+
+                rows.forEach((r) => {
+                    r.style.transition = '';
+                    r.style.transform = '';
+                });
+                row.style.opacity = '';
+                row.style.background = '';
+                row.style.borderRadius = '';
+                row.style.zIndex = '';
+                row.style.boxShadow = '';
+
+                if (currentTargetIdx !== fromIdx && ytUpNextQueue[fromIdx]) {
+                    const [moved] = ytUpNextQueue.splice(fromIdx, 1);
+                    ytUpNextQueue.splice(currentTargetIdx, 0, moved);
+                    saveLockedSmartQueue();
+                    renderAppleQueueDrawer();
+                }
+            };
+
+            document.addEventListener('touchmove', onMove, { passive: false });
+            document.addEventListener('touchend', onEnd);
+        }, { passive: true });
+    });
+}
+
+function applyPlayerMarquee() {
+    ['player-title', 'player-artist'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (!el || !el.parentElement) return;
+
+        el.classList.remove('am-marquee-active');
+        el.style.removeProperty('--scroll-dist');
+        el.style.removeProperty('--scroll-dur');
+
+        // Reflow force taaki exact width mile
+        void el.offsetWidth;
+
+        const containerW = el.parentElement.clientWidth;
+        const textW = el.scrollWidth;
+        const overflow = textW - containerW;
+
+        if (containerW > 0 && overflow > 2) {
+            const dur = Math.max(4, Math.min(12, overflow / 25));
+            el.style.setProperty('--scroll-dist', `${overflow + 12}px`);
+            el.style.setProperty('--scroll-dur', `${dur.toFixed(1)}s`);
+            el.classList.add('am-marquee-active');
+        }
+    });
+}
+window.addEventListener('resize', applyPlayerMarquee);
 
 
 
@@ -4224,10 +5946,1702 @@ document.addEventListener('click', (e) => {
 }, true);
 
 setInterval(() => {
+    ensureAppleBottomQueueButton();
     const btn = findPlayerModeButton();
     if (btn && !btn.closest('#library-screen') && !btn.dataset.modeStyled) {
         btn.dataset.modeStyled = 'true';
         btn.removeAttribute('onclick');
         updatePlayerModeButtonUI(btn);
+    }
+}, 500);
+/* ============================================================================
+    APPLE MUSIC 120FPS LIQUID GLASS DOCK (EXACT PILL & SHELL ALIGNMENT FIX)
+   ============================================================================ */
+(function initAppleMusicLiquidDock() {
+    const oldWrap = document.getElementById('am-liquid-glass-dock-wrap');
+    if (oldWrap) oldWrap.remove();
+    const oldStyle = document.getElementById('am-liquid-dock-styles');
+    if (oldStyle) oldStyle.remove();
+
+    // 1. Inject GPU-Only CSS (Exact 1:1 Shell & Pill Alignment)
+    const style = document.createElement('style');
+    style.id = 'am-liquid-dock-styles';
+    style.textContent = `
+        #tab-stack, #search-stack, #bottom-navigation-container,
+        .bottom-nav-container, .bottom-nav, .bottom-bar, .nav-container, .tab-bar,
+        nav:not(#am-liquid-glass-dock-wrap) {
+            display: none !important;
+            height: 0 !important;
+            min-height: 0 !important;
+            padding: 0 !important;
+            margin: 0 !important;
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            pointer-events: none !important;
+        }
+
+        html, body {
+            background: #000000 !important;
+            width: 100% !important;
+            height: 100% !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            overflow: hidden !important;
+        }
+
+        #home-screen, #playlist-screen, #library-screen {
+            position: fixed !important;
+            top: 0 !important;
+            left: 0 !important;
+            right: 0 !important;
+            bottom: 0 !important;
+            width: 100vw !important;
+            height: 100dvh !important;
+            max-height: 100dvh !important;
+            margin: 0 !important;
+            padding-bottom: 120px !important;
+            overflow-y: auto !important;
+            -webkit-overflow-scrolling: touch !important;
+            box-sizing: border-box !important;
+        }
+
+        #am-liquid-glass-dock-wrap {
+            position: fixed;
+            bottom: max(14px, env(safe-area-inset-bottom));
+            left: 50%;
+            transform: translate3d(-50%, 0, 0);
+            z-index: 19500;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            pointer-events: auto;
+            will-change: transform;
+        }
+
+        .am-glass-dock {
+            position: relative;
+            width: min(372px, calc(100vw - 24px));
+            height: 54px;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: pan-y;
+        }
+
+        .am-dock-webgl {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 0;
+            pointer-events: none;
+            display: block;
+            border-radius: 9999px;
+        }
+
+        .am-glass-shell {
+            position: absolute;
+            top: 0;
+            height: 54px;
+            box-sizing: border-box;
+            border-radius: 9999px;
+            overflow: hidden;
+            border: 0.5px solid rgba(255, 255, 255, 0.38);
+            box-shadow:
+                0 14px 34px rgba(0, 0, 0, 0.62),
+                0 2px 8px rgba(0, 0, 0, 0.38),
+                inset 0 0.5px 0.5px rgba(255, 255, 255, 0.85),
+                inset 0 -0.5px 0.5px rgba(255, 255, 255, 0.25);
+            transform: translate3d(0, 0, 0);
+            will-change: transform, width;
+        }
+
+        .am-tabs-shell {
+            left: 0;
+            padding: 0;
+        }
+
+        .am-search-shell {
+            right: 0;
+            padding: 0;
+        }
+
+        .am-tab-indicator {
+            position: absolute;
+            top: 4px;
+            left: 0;
+            height: 46px;
+            box-sizing: border-box;
+            border-radius: 9999px;
+            background: rgba(255, 255, 255, 0.08);
+            border: 0.5px solid rgba(255, 255, 255, 0.64);
+            box-shadow:
+                0 3px 12px rgba(0, 0, 0, 0.28),
+                inset 0 0.5px 0.5px rgba(255, 255, 255, 0.95),
+                inset 0 -0.5px 0.5px rgba(255, 255, 255, 0.25);
+            pointer-events: none;
+            z-index: 1;
+            will-change: transform, width, opacity;
+        }
+
+        /* Exact 4px inset on left & right so all 3 tabs sit dead-center inside pill */
+        .am-tabs-row {
+            position: absolute;
+            top: 4px;
+            bottom: 4px;
+            left: 4px;
+            right: 4px;
+            z-index: 2;
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            align-items: center;
+            will-change: opacity, transform;
+        }
+
+        .am-tab-item {
+            position: relative;
+            width: 100%;
+            height: 100%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 5px;
+            padding: 0 4px;
+            border: none;
+            background: transparent;
+            border-radius: 9999px;
+            font-family: inherit;
+            font-size: 13px;
+            font-weight: 600;
+            color: #ffffff;
+            cursor: pointer;
+            outline: none;
+            white-space: nowrap;
+            -webkit-tap-highlight-color: transparent;
+            text-shadow: 0 1px 6px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.9);
+            transition: color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+
+        .am-tab-item:active {
+            transform: scale(0.92);
+        }
+
+        .am-tab-item[aria-selected="true"] {
+            color: #ff3b30;
+            font-weight: 700;
+        }
+
+        .am-tab-item svg {
+            width: 17px;
+            height: 17px;
+            flex-shrink: 0;
+            filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.85));
+        }
+
+        .am-collapsed-tab-btn {
+            position: absolute;
+            inset: 0;
+            z-index: 3;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: none;
+            background: transparent;
+            color: #ffffff;
+            cursor: pointer;
+            opacity: 0;
+            pointer-events: none;
+            transform: scale(0.6);
+            will-change: opacity, transform;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .am-collapsed-tab-btn:active {
+            transform: scale(0.88);
+        }
+
+        .am-collapsed-tab-btn svg {
+            width: 21px;
+            height: 21px;
+            filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.85));
+        }
+
+        .am-search-trigger {
+            position: absolute;
+            inset: 0;
+            z-index: 3;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            border: none;
+            background: transparent;
+            color: #ffffff;
+            cursor: pointer;
+            will-change: opacity, transform;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .am-search-trigger:active {
+            transform: scale(0.88);
+        }
+
+        .am-search-trigger svg {
+            width: 20px;
+            height: 20px;
+            filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.85));
+        }
+
+        .am-search-form {
+            position: relative;
+            z-index: 2;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            width: 100%;
+            height: 100%;
+            padding: 0 14px;
+            opacity: 0;
+            pointer-events: none;
+            will-change: opacity, transform;
+        }
+
+        .am-search-form svg {
+            width: 17px;
+            height: 17px;
+            color: rgba(255, 255, 255, 0.85);
+            flex-shrink: 0;
+        }
+
+        .am-search-input {
+            flex: 1 1 auto;
+            min-width: 0;
+            border: none;
+            background: transparent;
+            color: #ffffff;
+            font-family: inherit;
+            font-size: 15px;
+            font-weight: 500;
+            outline: none;
+            user-select: text;
+            -webkit-user-select: text;
+            text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+        }
+
+        .am-search-input::placeholder {
+            color: rgba(255, 255, 255, 0.65);
+        }
+
+        .am-clear-btn {
+            width: 22px;
+            height: 22px;
+            border-radius: 50%;
+            border: none;
+            background: rgba(255, 255, 255, 0.24);
+            color: #ffffff;
+            font-size: 12px;
+            line-height: 1;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        .am-clear-btn.visible {
+            display: inline-flex;
+        }
+
+        #mini-player {
+            bottom: calc(max(14px, env(safe-area-inset-bottom)) + 64px) !important;
+        }
+    `;
+    document.head.appendChild(style);
+
+    // 2. Real-Time Live Snapshot (Headings + Cards + Posters)
+    const TEX_SIZE = 512;
+    const ambientCanvas = document.createElement('canvas');
+    ambientCanvas.width = TEX_SIZE;
+    ambientCanvas.height = TEX_SIZE;
+    const ambientCtx = ambientCanvas.getContext('2d');
+    ambientCtx.imageSmoothingEnabled = true;
+
+    let ambientVersion = 1;
+    let lastSnapshotTime = 0;
+    let trailingTimer = null;
+    let baseScrollY = 0;
+    let currentScrollY = 0;
+
+    const corsSafeImgCache = new Map();
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 1;
+    probeCanvas.height = 1;
+    const probeCtx = probeCanvas.getContext('2d');
+
+    function getActiveScrollTop() {
+        const screens = ['home-screen', 'playlist-screen', 'library-screen'];
+        for (const id of screens) {
+            const el = document.getElementById(id);
+            if (el && el.style.display !== 'none') {
+                const inner = el.querySelector('.home-content') || el;
+                return inner.scrollTop || el.scrollTop || 0;
+            }
+        }
+        return window.scrollY || 0;
+    }
+
+    function getCorsSafeImage(src) {
+        if (!src) return null;
+        const cached = corsSafeImgCache.get(src);
+        if (cached !== undefined) return cached;
+
+        corsSafeImgCache.set(src, null);
+        const img = new Image();
+        if (!src.startsWith('data:') && !src.startsWith('blob:')) {
+            img.crossOrigin = 'anonymous';
+        }
+        img.onload = () => {
+            try {
+                probeCtx.clearRect(0, 0, 1, 1);
+                probeCtx.drawImage(img, 0, 0, 1, 1);
+                probeCtx.getImageData(0, 0, 1, 1);
+                corsSafeImgCache.set(src, img);
+                triggerLiveSnapshot(true);
+            } catch (err) {
+                corsSafeImgCache.set(src, null);
+            }
+        };
+        img.onerror = () => corsSafeImgCache.set(src, null);
+        img.src = src;
+        return null;
+    }
+
+    const BUFFER_MULT = 2.5; // Current screen + 1.5 screen neeche tak pre-rendered!
+    let bufferHeightPx = window.innerHeight * BUFFER_MULT;
+
+    function paintLiveSceneSnapshot() {
+        lastSnapshotTime = performance.now();
+        const vw = Math.max(1, window.innerWidth);
+        const vh = Math.max(1, window.innerHeight);
+        bufferHeightPx = vh * BUFFER_MULT;
+
+        const sx = TEX_SIZE / vw;
+        const sy = TEX_SIZE / bufferHeightPx;
+        const latestScroll = getActiveScrollTop();
+
+        ambientCtx.fillStyle = '#08090d';
+        ambientCtx.fillRect(0, 0, TEX_SIZE, TEX_SIZE);
+
+
+        document.querySelectorAll('h1, h2').forEach((h) => {
+            const hr = h.getBoundingClientRect();
+            if (hr.width <= 0 || hr.bottom < -40 || hr.top > bufferHeightPx) return;
+
+            ambientCtx.fillStyle = '#ffffff';
+            ambientCtx.font = `700 ${Math.max(8, Math.round(22 * sy))}px -apple-system, sans-serif`;
+            ambientCtx.fillText(h.textContent.trim(), hr.left * sx, hr.top * sy + 18 * sy);
+        });
+
+        const visibleCards = document.querySelectorAll('.home-card, .song-item, .playlist-card');
+        visibleCards.forEach((el) => {
+
+            if (isSearchOpen && !el.closest('#global-search-results')) return;
+
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0 || rect.bottom < -80 || rect.top > bufferHeightPx) return;
+
+
+            const imgEl = el.querySelector('img');
+            if (imgEl) {
+                const ir = imgEl.getBoundingClientRect();
+                if (ir.right < 0 || ir.left > vw) return;
+                const ix = ir.left * sx;
+                const iy = ir.top * sy;
+                const iw = ir.width * sx;
+                const ih = ir.height * sy;
+
+                const safeImg = getCorsSafeImage(imgEl.currentSrc || imgEl.src);
+                if (safeImg) {
+                    ambientCtx.drawImage(safeImg, ix, iy, iw, ih);
+                } else {
+                    ambientCtx.fillStyle = '#1c1c1e';
+                    ambientCtx.fillRect(ix, iy, iw, ih);
+                }
+            }
+
+            const titleEl = el.querySelector('h4, p');
+            if (titleEl && titleEl.textContent.trim()) {
+                const tr = titleEl.getBoundingClientRect();
+                ambientCtx.fillStyle = '#ffffff';
+                ambientCtx.font = `600 ${Math.max(6, Math.round(13 * sy))}px -apple-system, sans-serif`;
+                ambientCtx.fillText(titleEl.textContent.trim(), tr.left * sx, tr.top * sy + 11 * sy, rect.width * sx);
+            }
+        });
+
+        baseScrollY = latestScroll;
+        currentScrollY = latestScroll;
+        ambientVersion++;
+    }
+
+    let isScrollingNow = false;
+    let scrollEndTimer = null;
+
+    function triggerLiveSnapshot(force = false) {
+        if (force) {
+            if (trailingTimer) clearTimeout(trailingTimer);
+            paintLiveSceneSnapshot();
+            return;
+        }
+        // Agar scroll chal raha hai, toh DOM snapshot mat lo — sirf GPU u_scrollDelta se shift hoga!
+        if (isScrollingNow) return;
+
+        if (trailingTimer) clearTimeout(trailingTimer);
+        trailingTimer = setTimeout(() => {
+            if (!isScrollingNow) paintLiveSceneSnapshot();
+        }, 120);
+    }
+
+    function scheduleSnapshot(delay = 50) {
+        if (delay === 0) {
+            triggerLiveSnapshot(true);
+        } else {
+            if (trailingTimer) clearTimeout(trailingTimer);
+            trailingTimer = setTimeout(() => paintLiveSceneSnapshot(), delay);
+        }
+    }
+
+    document.addEventListener('scroll', () => {
+        currentScrollY = getActiveScrollTop();
+        isScrollingNow = true;
+
+        // GPU ko turant jagao (Sirf u_scrollDelta uniform update hoga, ZERO DOM lag!)
+        if (typeof wakeDock === 'function') wakeDock();
+
+        if (scrollEndTimer) clearTimeout(scrollEndTimer);
+        scrollEndTimer = setTimeout(() => {
+            isScrollingNow = false;
+            paintLiveSceneSnapshot();
+            if (typeof wakeDock === 'function') wakeDock();
+        }, 140);
+    }, { passive: true, capture: true });
+
+
+    document.addEventListener('load', (e) => {
+        if (e.target && e.target.tagName === 'IMG') triggerLiveSnapshot(true);
+    }, true);
+
+    // 3. Build Dock DOM
+    const glyph = (d) => `
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="${d}" />
+        </svg>
+    `;
+
+    const navItems = [
+        { value: 'home', appTab: 'home', label: 'Home', icon: glyph('M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z') },
+        { value: 'browse', appTab: 'all-songs', label: 'Browse', icon: glyph('M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4.2 7.8-2.1 5.3-5.3 2.1 2.1-5.3 5.3-2.1z') },
+        { value: 'library', appTab: 'library', label: 'Library', icon: glyph('m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5') }
+    ];
+    const searchIcon = glyph('M11 18a7 7 0 1 1 0-14 7 7 0 0 1 0 14zm5-2 4 4');
+
+    const wrap = document.createElement('div');
+    wrap.id = 'am-liquid-glass-dock-wrap';
+
+    const dock = document.createElement('div');
+    dock.className = 'am-glass-dock';
+
+    const glCanvas = document.createElement('canvas');
+    glCanvas.className = 'am-dock-webgl';
+    dock.appendChild(glCanvas);
+
+    const tabsShell = document.createElement('div');
+    tabsShell.className = 'am-glass-shell am-tabs-shell';
+
+    const indicator = document.createElement('div');
+    indicator.className = 'am-tab-indicator';
+    tabsShell.appendChild(indicator);
+
+    const tabsRow = document.createElement('div');
+    tabsRow.className = 'am-tabs-row';
+    tabsRow.setAttribute('role', 'tablist');
+
+    const collapsedBtn = document.createElement('button');
+    collapsedBtn.type = 'button';
+    collapsedBtn.className = 'am-collapsed-tab-btn';
+    collapsedBtn.setAttribute('aria-label', 'Back to tabs');
+
+    const searchShell = document.createElement('div');
+    searchShell.className = 'am-glass-shell am-search-shell';
+
+    const searchTrigger = document.createElement('button');
+    searchTrigger.type = 'button';
+    searchTrigger.className = 'am-search-trigger';
+    searchTrigger.innerHTML = searchIcon;
+
+    const searchForm = document.createElement('div');
+    searchForm.className = 'am-search-form';
+    searchForm.innerHTML = `${searchIcon}`;
+
+    const dockInput = document.createElement('input');
+    dockInput.type = 'search';
+    dockInput.className = 'am-search-input';
+    dockInput.placeholder = 'Search JioSaavn, Audius & Cloud...';
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'am-clear-btn';
+    clearBtn.textContent = '✕';
+
+    searchForm.appendChild(dockInput);
+    searchForm.appendChild(clearBtn);
+    searchShell.appendChild(searchTrigger);
+    searchShell.appendChild(searchForm);
+
+    let currentTab = 'home';
+    let isSearchOpen = false;
+    let isDraggingPill = false;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const metrics = { dockW: 366, dockLeft: 12, dockTop: 760, tabCenters: [52, 151, 250], tabWidths: [94, 94, 94] };
+    const pillSpring = { x: 4, w: 94, tx: 4, tw: 94, vx: 0, vw: 0 };
+    const morphSpring = { t: 0, target: 0, v: 0 };
+    const buttons = new Map();
+
+    function getExactPillTarget(tabVal) {
+        const idx = navItems.findIndex(i => i.value === tabVal);
+        const safeIdx = idx >= 0 ? idx : 0;
+        const fullTabsW = metrics.dockW - 64;
+        const innerW = fullTabsW - 8; // Matches left: 4px; right: 4px on .am-tabs-row
+        const slotW = innerW / 3;
+        return {
+            x: 4 + safeIdx * slotW,
+            w: slotW
+        };
+    }
+
+    function measureLayout() {
+        const dockRect = dock.getBoundingClientRect();
+        metrics.dockW = dockRect.width || Math.min(372, window.innerWidth - 24);
+        metrics.dockLeft = dockRect.left;
+        metrics.dockTop = dockRect.top;
+
+        glCanvas.width = Math.round(metrics.dockW * dpr);
+        glCanvas.height = Math.round(54 * dpr);
+
+        const fullTabsW = metrics.dockW - 64;
+        const innerW = fullTabsW - 8;
+        const slotW = innerW / 3;
+        metrics.tabWidths = [slotW, slotW, slotW];
+        metrics.tabCenters = [4 + slotW * 0.5, 4 + slotW * 1.5, 4 + slotW * 2.5];
+
+        const target = getExactPillTarget(currentTab);
+        pillSpring.tx = target.x;
+        pillSpring.tw = target.w;
+        if (!isDraggingPill) {
+            pillSpring.x = pillSpring.tx;
+            pillSpring.w = pillSpring.tw;
+        }
+    }
+
+    function updateCollapsedIcon() {
+        const activeObj = navItems.find(i => i.value === currentTab) || navItems[0];
+        collapsedBtn.innerHTML = activeObj.icon;
+    }
+
+    function selectDockTab(nextTab, triggerSwitch = true) {
+        const changed = currentTab !== nextTab;
+        currentTab = nextTab;
+        buttons.forEach((btn, val) => {
+            const sel = val === currentTab;
+            btn.setAttribute('aria-selected', String(sel));
+            btn.tabIndex = sel ? 0 : -1;
+        });
+        updateCollapsedIcon();
+
+        const target = getExactPillTarget(currentTab);
+        pillSpring.tx = target.x;
+        pillSpring.tw = target.w;
+
+        if (typeof wakeDock === 'function') wakeDock();
+
+        const navObj = navItems.find(i => i.value === nextTab);
+        if (changed && triggerSwitch && navObj && typeof switchTab === 'function') {
+            switchTab(navObj.appTab);
+        }
+        if (changed) scheduleSnapshot(0);
+    }
+
+    navItems.forEach((item) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'am-tab-item';
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', String(item.value === currentTab));
+        btn.innerHTML = `${item.icon}<span>${item.label}</span>`;
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            selectDockTab(item.value, true);
+        });
+        buttons.set(item.value, btn);
+        tabsRow.appendChild(btn);
+    });
+
+    // Finger-Slide Pill Gesture
+    tabsShell.addEventListener('touchstart', (e) => {
+        if (isSearchOpen || e.touches.length !== 1) return;
+        isDraggingPill = true;
+    }, { passive: true });
+
+    tabsShell.addEventListener('touchmove', (e) => {
+        if (!isDraggingPill || isSearchOpen || e.touches.length !== 1) return;
+        const fullTabsW = metrics.dockW - 64;
+        const touchX = e.touches[0].clientX - metrics.dockLeft;
+        const clampedX = Math.max(4, Math.min(fullTabsW - pillSpring.w - 4, touchX - pillSpring.w * 0.5));
+        pillSpring.tx = clampedX;
+
+        const pillCenter = clampedX + pillSpring.w * 0.5;
+        let closestTab = currentTab;
+        let minDist = Infinity;
+        navItems.forEach((item, i) => {
+            const dist = Math.abs(pillCenter - metrics.tabCenters[i]);
+            if (dist < minDist) {
+                minDist = dist;
+                closestTab = item.value;
+            }
+        });
+        if (closestTab !== currentTab) {
+            currentTab = closestTab;
+            buttons.forEach((btn, val) => btn.setAttribute('aria-selected', String(val === currentTab)));
+            updateCollapsedIcon();
+        }
+    }, { passive: true });
+
+    tabsShell.addEventListener('touchend', () => {
+        if (!isDraggingPill) return;
+        isDraggingPill = false;
+        selectDockTab(currentTab, true);
+    }, { passive: true });
+
+    tabsShell.appendChild(tabsRow);
+    tabsShell.appendChild(collapsedBtn);
+
+    dock.appendChild(tabsShell);
+    dock.appendChild(searchShell);
+    wrap.appendChild(dock);
+    document.body.appendChild(wrap);
+
+    function openMorphSearch(e) {
+        if (e) e.stopPropagation();
+        if (isSearchOpen) return;
+        isSearchOpen = true;
+        searchOpen = true;
+        morphSpring.target = 1;
+
+        // 1. Dock morph turant start karo (Zero delay)
+        if (typeof wakeDock === 'function') wakeDock();
+
+        // 2. Background screens (Home/Browse/Library) turant hide karo taaki neeche na dikhein
+        document.body.classList.add('search-active');
+        ['home-screen', 'playlist-screen', 'library-screen'].forEach(id => {
+            const sc = document.getElementById(id);
+            if (sc) sc.style.setProperty('visibility', 'hidden', 'important');
+        });
+
+        let tray = document.getElementById('global-search-results');
+        if (!tray) {
+            tray = document.createElement('div');
+            tray.id = 'global-search-results';
+        }
+        if (tray.parentElement !== document.body) {
+            document.body.appendChild(tray);
+        }
+
+        tray.style.cssText = `
+            display: block !important;
+            position: fixed !important;
+            top: 0 !important;
+            left: 0 !important;
+            right: 0 !important;
+            bottom: 0 !important;
+            width: 100% !important;
+            height: 100% !important;
+            box-sizing: border-box !important;
+            background: #000000 !important;
+            z-index: 19000 !important;
+            overflow-y: auto !important;
+            -webkit-overflow-scrolling: touch !important;
+            padding: 20px 0 90px 0 !important;
+        `;
+
+
+        // 3. Heavy recent-history render ko agle frame par daalo taaki morph freeze na ho
+        requestAnimationFrame(() => {
+            if (isSearchOpen && typeof renderRecentSearchHistoryTray === 'function') {
+                renderRecentSearchHistoryTray(tray);
+            }
+            if (typeof scheduleSnapshot === 'function') scheduleSnapshot(0);
+        });
+
+        // 4. Single clean focus (iOS gesture ke andar)
+        dockInput.focus({ preventScroll: true });
+    }
+
+
+    function closeMorphSearch(e) {
+        if (e) e.stopPropagation();
+        isSearchOpen = false;
+        searchOpen = false;
+        morphSpring.target = 0;
+
+        // Turant close morph start karo
+        if (typeof wakeDock === 'function') wakeDock();
+
+        dockInput.blur();
+        dockInput.value = '';
+        clearBtn.classList.remove('visible');
+
+        const legacyInput = document.getElementById('app-search-input');
+        if (legacyInput) legacyInput.value = '';
+
+        // Tray ko turant hide karo, DOM cleanup thoda baad mein
+        const tray = document.getElementById('global-search-results');
+        if (tray) tray.style.setProperty('display', 'none', 'important');
+
+        document.body.classList.remove('search-active');
+        ['home-screen', 'playlist-screen', 'library-screen'].forEach(id => {
+            const sc = document.getElementById(id);
+            if (sc) sc.style.removeProperty('visibility');
+        });
+
+        setTimeout(() => {
+            if (!isSearchOpen && tray) tray.innerHTML = '';
+            if (typeof closeSearchStack === 'function') closeSearchStack();
+            scheduleSnapshot(0);
+        }, 180);
+    }
+
+    searchTrigger.addEventListener('click', openMorphSearch);
+    collapsedBtn.addEventListener('click', closeMorphSearch);
+
+
+    dockInput.addEventListener('input', () => {
+        clearBtn.classList.toggle('visible', dockInput.value.length > 0);
+        const legacyInput = document.getElementById('app-search-input');
+        if (legacyInput) legacyInput.value = dockInput.value;
+        if (typeof window.handleHybridSearch === 'function') {
+            window.handleHybridSearch();
+        } else if (typeof handleHybridSearch === 'function') {
+            handleHybridSearch();
+        }
+    });
+
+    dockInput.addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') dockInput.blur();
+    });
+
+    clearBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        dockInput.value = '';
+        clearBtn.classList.remove('visible');
+        const legacyInput = document.getElementById('app-search-input');
+        if (legacyInput) legacyInput.value = '';
+        if (typeof window.handleHybridSearch === 'function') {
+            window.handleHybridSearch();
+        }
+        dockInput.focus();
+    });
+
+    const origPlayCloud = window.playSelectedCloudSong;
+    if (typeof origPlayCloud === 'function') {
+        window.playSelectedCloudSong = function(song) {
+            origPlayCloud(song);
+            if (isSearchOpen) closeMorphSearch();
+        };
+    }
+
+    const origLoadInSearch = window.loadSong;
+    if (typeof origLoadInSearch === 'function') {
+        window.loadSong = function(idx) {
+            origLoadInSearch(idx);
+            if (isSearchOpen) closeMorphSearch();
+        };
+    }
+
+    // 4. Single Unified WebGL2 Shader
+    const gl = glCanvas.getContext('webgl2', {
+        antialias: true,
+        alpha: true,
+        preserveDrawingBuffer: true,
+        powerPreference: 'high-performance'
+    });
+
+    const vs = `#version 300 es
+        in vec2 a_pos;
+        void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+    `;
+
+    const fs = `#version 300 es
+        precision highp float;
+        uniform sampler2D u_tex;
+        uniform vec2 u_size;
+        uniform vec2 u_origin;
+        uniform vec2 u_viewport;
+        uniform float u_scrollDelta;
+        uniform vec4 u_leftShell;
+        uniform vec4 u_rightShell;
+        uniform vec4 u_pill;
+        uniform float u_pillAlpha;
+        out vec4 fragColor;
+
+        float sdPill(vec2 p, vec2 c, vec2 h) {
+            float r = min(h.x, h.y);
+            vec2 q = abs(p - c) - (h - vec2(r));
+            return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+        }
+
+        vec3 sampleBg(vec2 screenPx) {
+            vec2 shifted = vec2(screenPx.x, screenPx.y + u_scrollDelta);
+            vec2 uv = clamp(shifted / max(u_viewport, vec2(1.0)), 0.002, 0.998);
+            return texture(u_tex, uv).rgb;
+        }
+
+        void main() {
+            vec2 localPx = vec2(gl_FragCoord.x, u_size.y - gl_FragCoord.y);
+            float dLeft = sdPill(localPx, u_leftShell.xy, u_leftShell.zw);
+            float dRight = sdPill(localPx, u_rightShell.xy, u_rightShell.zw);
+
+            if (dLeft > 0.0 && dRight > 0.0) {
+                fragColor = vec4(0.0);
+                return;
+            }
+
+            bool isLeft = (dLeft <= dRight);
+            vec4 shell = isLeft ? u_leftShell : u_rightShell;
+            float dOuter = isLeft ? dLeft : dRight;
+
+            vec2 eps = vec2(1.0, 0.0);
+            vec2 gradOuter = normalize(vec2(
+                sdPill(localPx + eps.xy, shell.xy, shell.zw) - sdPill(localPx - eps.xy, shell.xy, shell.zw),
+                sdPill(localPx + eps.yx, shell.xy, shell.zw) - sdPill(localPx - eps.yx, shell.xy, shell.zw)
+            ) + 1e-5);
+
+            float rimWidth = shell.w * 0.34;
+            float rim = smoothstep(-rimWidth, 0.0, dOuter);
+            float bend = rim * rim * rim;
+            vec2 offset = -gradOuter * (bend * 46.0) + (shell.xy - localPx) * 0.08;
+
+            float inPill = 0.0;
+            float pillHighlight = 0.0;
+            if (isLeft && u_pillAlpha > 0.01) {
+                float dPill = sdPill(localPx, u_pill.xy, u_pill.zw);
+                if (dPill < 0.0) {
+                    inPill = u_pillAlpha;
+                    vec2 gradPill = normalize(vec2(
+                        sdPill(localPx + eps.xy, u_pill.xy, u_pill.zw) - sdPill(localPx - eps.xy, u_pill.xy, u_pill.zw),
+                        sdPill(localPx + eps.yx, u_pill.xy, u_pill.zw) - sdPill(localPx - eps.yx, u_pill.xy, u_pill.zw)
+                    ) + 1e-5);
+                    float rimP = smoothstep(-u_pill.w * 0.48, 0.0, dPill);
+                    float bendP = rimP * rimP;
+                    offset += (-gradPill * (bendP * 18.0) + (u_pill.xy - localPx) * 0.12) * u_pillAlpha;
+                    pillHighlight = smoothstep(-2.4, 0.0, dPill) * 0.34 * u_pillAlpha;
+                }
+            }
+
+            vec2 screenPx = u_origin + localPx;
+            float blurR = 2.0;
+            float disp = 1.0 + (bend * 0.85);
+
+            vec3 c0 = vec3(
+                sampleBg(screenPx + offset * disp).r,
+                sampleBg(screenPx + offset).g,
+                sampleBg(screenPx + offset / disp).b
+            );
+            vec3 c1 = sampleBg(screenPx + offset + vec2(blurR, 0.0));
+            vec3 c2 = sampleBg(screenPx + offset + vec2(-blurR, 0.0));
+            vec3 c3 = sampleBg(screenPx + offset + vec2(0.0, blurR));
+            vec3 c4 = sampleBg(screenPx + offset + vec2(0.0, -blurR));
+            vec3 c5 = sampleBg(screenPx + offset + vec2(blurR * 0.7, blurR * 0.7));
+            vec3 c6 = sampleBg(screenPx + offset + vec2(-blurR * 0.7, blurR * 0.7));
+            vec3 c7 = sampleBg(screenPx + offset + vec2(blurR * 0.7, -blurR * 0.7));
+            vec3 c8 = sampleBg(screenPx + offset + vec2(-blurR * 0.7, -blurR * 0.7));
+            vec3 col = (c0 * 2.0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8) / 10.0;
+
+            col = mix(col, vec3(1.0), 0.05 + inPill * 0.07);
+            float topSheen = smoothstep(u_size.y * 0.38, 0.0, localPx.y) * 0.08;
+            col += vec3(topSheen + smoothstep(-2.2, 0.0, dOuter) * 0.26 + pillHighlight);
+
+            float edgeAlpha = 1.0 - smoothstep(-1.2, 0.2, dOuter);
+            fragColor = vec4(col, edgeAlpha);
+        }
+    `;
+
+
+    function compile(type, src) {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const aPos = gl.getAttribLocation(prog, 'a_pos');
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ambientCanvas);
+
+    const uSize = gl.getUniformLocation(prog, 'u_size');
+    const uOrigin = gl.getUniformLocation(prog, 'u_origin');
+    const uViewport = gl.getUniformLocation(prog, 'u_viewport');
+    const uScrollDelta = gl.getUniformLocation(prog, 'u_scrollDelta');
+    const uLeftShell = gl.getUniformLocation(prog, 'u_leftShell');
+    const uRightShell = gl.getUniformLocation(prog, 'u_rightShell');
+    const uPill = gl.getUniformLocation(prog, 'u_pill');
+    const uPillAlpha = gl.getUniformLocation(prog, 'u_pillAlpha');
+    let uploadedVersion = ambientVersion;
+
+    updateCollapsedIcon();
+    measureLayout();
+    paintLiveSceneSnapshot();
+    setTimeout(() => {
+        measureLayout();
+        paintLiveSceneSnapshot();
+    }, 250);
+    window.addEventListener('resize', () => {
+        measureLayout();
+        triggerLiveSnapshot(true);
+    });
+
+    // 5. Unified 120fps Spring Physics Loop (With Idle-Sleep Mode)
+    let rafId = null;
+    let isLoopActive = false;
+
+    function wakeDock() {
+        if (!isLoopActive) {
+            isLoopActive = true;
+            rafId = requestAnimationFrame(animate);
+        }
+    }
+
+    function animate() {
+        morphSpring.v = (morphSpring.v + (morphSpring.target - morphSpring.t) * 0.22) * 0.72;
+        morphSpring.t += morphSpring.v;
+        const m = Math.max(0, Math.min(1.04, morphSpring.t));
+
+        const fullTabsW = metrics.dockW - 64;
+        const leftW = fullTabsW + (54 - fullTabsW) * m;
+        const rightW = 54 + (fullTabsW - 54) * m;
+
+        tabsShell.style.width = `${leftW}px`;
+        searchShell.style.width = `${rightW}px`;
+
+        const tabFade = Math.max(0, 1 - m * 1.8);
+        const searchFade = Math.max(0, (m - 0.35) / 0.65);
+
+        tabsRow.style.opacity = tabFade;
+        tabsRow.style.pointerEvents = tabFade > 0.5 ? 'auto' : 'none';
+        tabsRow.style.transform = `scale(${0.9 + 0.1 * tabFade})`;
+
+        collapsedBtn.style.opacity = searchFade;
+        collapsedBtn.style.pointerEvents = searchFade > 0.5 ? 'auto' : 'none';
+        collapsedBtn.style.transform = `scale(${0.65 + 0.35 * searchFade})`;
+
+        searchTrigger.style.opacity = tabFade;
+        searchTrigger.style.pointerEvents = tabFade > 0.5 ? 'auto' : 'none';
+        searchTrigger.style.transform = `scale(${0.7 + 0.3 * tabFade})`;
+
+        searchForm.style.opacity = searchFade;
+        searchForm.style.pointerEvents = searchFade > 0.5 ? 'auto' : 'none';
+        searchForm.style.transform = `translate3d(${(1 - searchFade) * 10}px, 0, 0)`;
+
+        const stiffness = isDraggingPill ? 0.42 : 0.25;
+        const damping = isDraggingPill ? 0.68 : 0.73;
+        pillSpring.vx = (pillSpring.vx + (pillSpring.tx - pillSpring.x) * stiffness) * damping;
+        pillSpring.vw = (pillSpring.vw + (pillSpring.tw - pillSpring.w) * stiffness) * damping;
+        pillSpring.x += pillSpring.vx;
+        pillSpring.w += pillSpring.vw;
+
+        const stretch = Math.min(10, Math.abs(pillSpring.vx) * 0.45);
+        const renderW = pillSpring.w + stretch;
+        const renderX = pillSpring.x - stretch * 0.5;
+
+        indicator.style.width = `${renderW}px`;
+        indicator.style.opacity = tabFade;
+        indicator.style.transform = `translate3d(${renderX}px, 0, 0)`;
+
+        const needsTexUpload = (uploadedVersion !== ambientVersion);
+
+        if (gl) {
+            if (needsTexUpload) {
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, ambientCanvas);
+                uploadedVersion = ambientVersion;
+            }
+
+            const w = glCanvas.width;
+            const h = glCanvas.height;
+            gl.viewport(0, 0, w, h);
+
+            gl.uniform2f(uSize, w, h);
+            gl.uniform2f(uOrigin, metrics.dockLeft * dpr, metrics.dockTop * dpr);
+            gl.uniform2f(uViewport, window.innerWidth * dpr, bufferHeightPx * dpr);
+
+            gl.uniform1f(uScrollDelta, (currentScrollY - baseScrollY) * dpr);
+
+            const halfH = 27 * dpr;
+            gl.uniform4f(uLeftShell, (leftW * 0.5) * dpr, halfH, (leftW * 0.5) * dpr, halfH);
+            gl.uniform4f(uRightShell, (metrics.dockW - rightW * 0.5) * dpr, halfH, (rightW * 0.5) * dpr, halfH);
+            gl.uniform4f(uPill, (renderX + renderW * 0.5) * dpr, halfH, (renderW * 0.5) * dpr, 23 * dpr);
+            gl.uniform1f(uPillAlpha, tabFade);
+
+            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+
+        const isSettled =
+            !isDraggingPill &&
+            !needsTexUpload &&
+            Math.abs(morphSpring.v) < 0.001 &&
+            Math.abs(morphSpring.target - morphSpring.t) < 0.001 &&
+            Math.abs(pillSpring.vx) < 0.05 &&
+            Math.abs(pillSpring.tx - pillSpring.x) < 0.1 &&
+            Math.abs(pillSpring.vw) < 0.05 &&
+            Math.abs(pillSpring.tw - pillSpring.w) < 0.1;
+
+        if (isSettled) {
+            isLoopActive = false;
+            rafId = null;
+        } else {
+            rafId = requestAnimationFrame(animate);
+        }
+    }
+
+    // Wake dock on any interaction or scroll
+    document.addEventListener('scroll', wakeDock, { passive: true, capture: true });
+    dock.addEventListener('touchstart', wakeDock, { passive: true });
+    dock.addEventListener('touchmove', wakeDock, { passive: true });
+    dock.addEventListener('click', wakeDock);
+    window.addEventListener('resize', wakeDock);
+
+    wakeDock();
+})();
+
+function extractYtCanvasId(url) {
+    if (!url) return '';
+    const match = url.match(/(?:shorts\/|youtu\.be\/|v=|embed\/)([A-Za-z0-9_-]{11})/);
+    return match ? match[1] : (url.trim().length === 11 ? url.trim() : '');
+}
+
+
+/* ============================================================================
+    HYBRID CANVAS ENGINE (CLOUDINARY + CACHE API + CLOUDFLARE KV SYNC)
+   ============================================================================ */
+
+let canvasVault = JSON.parse(localStorage.getItem('am_canvas_vault_v1') || '{}');
+
+// 1. Helper: Song ke liye unique vault key (Cloudflare sync ke liye)
+function getCanvasVaultKey(song) {
+    if (!song) return '';
+    if (song.cloudId) return `cloud:${song.cloudId}`;
+    if (song.driveId) return `drive:${song.driveId}`;
+    if (song.saavnId) return `saavn:${song.saavnId}`;
+    return `name:${(song.name || '').toLowerCase().trim()}__${(song.artist || '').toLowerCase().trim()}`;
+}
+
+// 2. Helper: YouTube ID Extractor
+function extractYtCanvasId(url) {
+    if (!url) return '';
+    const match = url.match(/(?:shorts\/|youtu\.be\/|v=|embed\/)([A-Za-z0-9_-]{11})/);
+    return match ? match[1] : (url.trim().length === 11 ? url.trim() : '');
+}
+
+// 3. Helper: Cloudinary Embed Link -> Optimized Raw .mp4 Auto-Converter
+function normalizeCanvasUrl(raw) {
+    let url = (raw || '').trim().replace(/^["']|["']$/g, '');
+    if (!url) return '';
+
+    if (url.includes('player.cloudinary.com/embed')) {
+        try {
+            const u = new URL(url);
+            const cloud = u.searchParams.get('cloud_name') || 'dh7lsxevl';
+            const pubId = u.searchParams.get('public_id');
+            if (pubId) {
+                return `https://res.cloudinary.com/${cloud}/video/upload/q_auto:good,w_720,ac_none,vc_auto/${pubId}.mp4`;
+            }
+        } catch (e) {}
+    }
+
+    if (url.includes('res.cloudinary.com') && url.includes('/video/upload/')) {
+        if (!url.includes('ac_none') && !url.includes('q_auto')) {
+            return url.replace('/video/upload/', '/video/upload/q_auto:good,w_720,ac_none,vc_auto/');
+        }
+    }
+
+    return url;
+}
+
+// 4. Cloudflare KV Push & Pull (Existing VAULT_URL use karta hai)
+async function pushCanvasVaultToCloud() {
+    localStorage.setItem('am_canvas_vault_v1', JSON.stringify(canvasVault));
+    try {
+        await fetch(VAULT_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ canvasVault })
+        });
+        console.log("☁️ Canvas Vault Synced to Cloudflare!");
+    } catch (e) {
+        console.warn("Canvas Vault push skipped:", e);
+    }
+}
+
+async function pullCanvasVaultFromCloud() {
+    try {
+        const res = await fetch(`${VAULT_URL}?t=${Date.now()}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.canvasVault && typeof data.canvasVault === 'object') {
+            canvasVault = { ...data.canvasVault, ...canvasVault };
+            localStorage.setItem('am_canvas_vault_v1', JSON.stringify(canvasVault));
+            console.log(`✅ Synced ${Object.keys(canvasVault).length} canvas videos from Cloudflare!`);
+        }
+    } catch (e) {
+        console.warn("Canvas Vault pull failed:", e);
+    }
+}
+
+// App load hote hi Cloudflare se Canvas links uthao
+window.addEventListener('load', () => {
+    pullCanvasVaultFromCloud();
+});
+
+// 5. Offline Cache API Engine (Zero Data & Instant Loop)
+async function getCachedCanvasBlobUrl(mp4Url) {
+    const optimizedUrl = normalizeCanvasUrl(mp4Url);
+    if (!('caches' in window)) return optimizedUrl;
+
+    try {
+        const cache = await caches.open('canvas-video-cache-v1');
+        const cached = await cache.match(optimizedUrl);
+        if (cached) {
+            const blob = await cached.blob();
+            return URL.createObjectURL(blob); // Instant offline playback (0 KB data)
+        }
+        const res = await fetch(optimizedUrl);
+        if (res.ok) {
+            await cache.put(optimizedUrl, res.clone());
+            const blob = await res.blob();
+            return URL.createObjectURL(blob);
+        }
+    } catch (e) {
+        console.warn('Canvas cache fallback:', e);
+    }
+    return optimizedUrl;
+}
+
+// 6. Main Canvas Player Updater (Cached MP4 + YT Fallback)
+async function updateYtCanvas(song) {
+    const frame = document.getElementById('canvas-yt-frame');
+    const video = document.getElementById('canvas-mp4-video');
+    const scrim = document.getElementById('canvas-bg-scrim');
+    const pScreen = document.getElementById('player-screen');
+    if (!scrim || !pScreen) return;
+
+    const vaultKey = getCanvasVaultKey(song);
+    const rawCanvas = ((song && song.ytCanvasId) || (vaultKey && canvasVault[vaultKey]) || '').trim();
+    const cleanedCanvas = normalizeCanvasUrl(rawCanvas);
+    const isMp4 = /^https?:\/\//i.test(cleanedCanvas) && (
+        cleanedCanvas.toLowerCase().includes('.mp4') ||
+        cleanedCanvas.toLowerCase().includes('.mov') ||
+        cleanedCanvas.toLowerCase().includes('.webm') ||
+        cleanedCanvas.toLowerCase().includes('res.cloudinary.com')
+    );
+
+    // A. CLOUDINARY / DIRECT MP4 (Cached & Seamless Loop)
+    if (isMp4 && video) {
+        if (frame) {
+            frame.src = '';
+            frame.dataset.currentId = '';
+            frame.classList.remove('active');
+        }
+        if (video.dataset.currentUrl !== cleanedCanvas) {
+            video.dataset.currentUrl = cleanedCanvas;
+            const playUrl = await getCachedCanvasBlobUrl(cleanedCanvas);
+            if (video.dataset.currentUrl === cleanedCanvas) {
+                video.src = playUrl;
+                video.play().catch(() => {});
+            }
+        }
+        video.classList.add('active');
+        scrim.classList.add('active');
+        pScreen.classList.add('has-canvas');
+        return;
+    }
+
+    // B. YOUTUBE SHORT FALLBACK
+    if (video) {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        video.dataset.currentUrl = '';
+        video.classList.remove('active');
+    }
+
+    const ytId = cleanedCanvas ? extractYtCanvasId(cleanedCanvas) : '';
+    if (ytId && frame) {
+        const origin = (location.origin && location.origin !== 'null')
+            ? `&origin=${encodeURIComponent(location.origin)}`
+            : '';
+        const targetSrc = `https://www.youtube.com/embed/${ytId}?autoplay=1&mute=1&loop=1&playlist=${ytId}&controls=0&playsinline=1&rel=0&modestbranding=1${origin}`;
+
+        if (frame.dataset.currentId !== ytId) {
+            frame.src = targetSrc;
+            frame.dataset.currentId = ytId;
+        }
+        frame.classList.add('active');
+        scrim.classList.add('active');
+        pScreen.classList.add('has-canvas');
+    } else {
+        if (frame) {
+            frame.src = '';
+            frame.dataset.currentId = '';
+            frame.classList.remove('active');
+        }
+        scrim.classList.remove('active');
+        pScreen.classList.remove('has-canvas');
+    }
+}
+
+// 7. Set / Remove Video Canvas (Saves Locally + Cloudflare KV)
+function setSongYtCanvas() {
+    const menu = document.getElementById('song-options-menu');
+    if (menu) menu.style.display = 'none';
+
+    const targetIdx = currentIndex;
+    const song = playlist[targetIdx];
+    if (!song) {
+        alert('Koi gaana selected nahi hai!');
+        return;
+    }
+
+    const vaultKey = getCanvasVaultKey(song);
+    const existing = song.ytCanvasId || (vaultKey && canvasVault[vaultKey]) || '';
+
+    const raw = prompt(
+        `Paste Cloudinary .mp4 / Embed link or YouTube Short link for "${song.name}" (empty to remove):`,
+        existing
+    );
+    if (raw === null) return;
+
+    const cleaned = normalizeCanvasUrl(raw);
+    const isMp4 = /^https?:\/\//i.test(cleaned) && (
+        cleaned.toLowerCase().includes('.mp4') ||
+        cleaned.toLowerCase().includes('.mov') ||
+        cleaned.toLowerCase().includes('.webm') ||
+        cleaned.toLowerCase().includes('res.cloudinary.com')
+    );
+    const ytId = extractYtCanvasId(cleaned);
+
+    if (cleaned && !isMp4 && !ytId) {
+        alert('Link accept nahi hua! Copy kiya hua link:\n' + cleaned);
+        return;
+    }
+
+    const finalVal = isMp4 ? cleaned : (ytId || '');
+    song.ytCanvasId = finalVal;
+
+    // Vault update + Cloudflare KV sync
+    if (vaultKey) {
+        if (finalVal) canvasVault[vaultKey] = finalVal;
+        else delete canvasVault[vaultKey];
+        pushCanvasVaultToCloud();
+    }
+
+    if (typeof savePlaylistToDisk === 'function') savePlaylistToDisk();
+
+    updateYtCanvas(song);
+    showTempMessage(finalVal ? ' Video Canvas Saved & Synced!' : ' Video Canvas Removed');
+}
+
+// 8. Player Top-Right 3-Dots Menu Toggle
+function toggleMenu(e) {
+    if (e) e.stopPropagation();
+    const menu = document.getElementById('song-options-menu');
+    if (!menu) return;
+
+    const isOpen = menu.style.display === 'block';
+    if (isOpen) {
+        menu.style.display = 'none';
+    } else {
+        menu.style.display = 'block';
+        menu.style.position = 'fixed';
+        menu.style.top = '65px';
+        menu.style.right = '18px';
+        menu.style.zIndex = '999999';
+    }
+}
+
+/* =================  SMART LIBRARY + BUTTON SYSTEM ================= */
+function getCurrentlyPlayingSong() {
+    return window.__tempPlayingSong || playlist[currentIndex] || null;
+}
+
+function isSongInLibrary(song) {
+    if (!song) return false;
+    const key = getSongKey(song);
+    const inPlaylist = playlist.some(p => p && (
+        (p.url && song.url && p.url === song.url) ||
+        (p.driveId && song.driveId && p.driveId === song.driveId) ||
+        (p.name && song.name && p.name.toLowerCase() === song.name.toLowerCase() &&
+         (p.artist || '').toLowerCase() === (song.artist || '').toLowerCase())
+    ));
+    const inUserLib = Array.isArray(userLibrary.songs) && userLibrary.songs.includes(key);
+    return inPlaylist || inUserLib;
+}
+
+function updatePlayerPlusButton(song = null, animate = false) {
+    const btn = document.getElementById('like-btn');
+    if (!btn) return;
+
+    const target = song || getCurrentlyPlayingSong();
+    const saved = isSongInLibrary(target);
+
+    if (saved) {
+        btn.classList.remove('fa-plus-circle');
+        btn.classList.add('fa-check-circle', 'in-library');
+    } else {
+        btn.classList.remove('fa-check-circle', 'in-library');
+        btn.classList.add('fa-plus-circle');
+    }
+
+    if (animate) {
+        btn.classList.remove('tick-pop');
+        void btn.offsetWidth; // Force reflow so animation replays cleanly
+        btn.classList.add('tick-pop');
+    }
+}
+
+function toggleCurrentSongInLibrary() {
+    const song = getCurrentlyPlayingSong();
+    if (!song) return;
+
+    const key = getSongKey(song);
+    const alreadyInLib = isSongInLibrary(song);
+
+    if (alreadyInLib) {
+        const idxInPlaylist = playlist.findIndex(p => p && (
+            (p.url && song.url && p.url === song.url) ||
+            (p.driveId && song.driveId && p.driveId === song.driveId) ||
+            (p.name && song.name && p.name.toLowerCase() === song.name.toLowerCase() &&
+             (p.artist || '').toLowerCase() === (song.artist || '').toLowerCase())
+        ));
+
+        if (idxInPlaylist !== -1) {
+            const removed = playlist.splice(idxInPlaylist, 1)[0];
+            window.__tempPlayingSong = removed || song;
+            if (currentIndex >= playlist.length) {
+                currentIndex = Math.max(0, playlist.length - 1);
+            }
+        }
+
+        if (Array.isArray(userLibrary.songs)) {
+            userLibrary.songs = userLibrary.songs.filter(k => k !== key && k !== idxInPlaylist);
+        }
+
+        savePlaylistToDisk();
+        saveLibraryToDisk();
+        renderPlaylist();
+        if (typeof renderHomeScreen === 'function') renderHomeScreen();
+
+        updatePlayerPlusButton(song, true);
+        showTempMessage('Removed from library');
+        return;
+    }
+
+    playlist.unshift(song);
+    if (!Array.isArray(userLibrary.songs)) userLibrary.songs = [];
+    if (key && !userLibrary.songs.includes(key)) {
+        userLibrary.songs.unshift(key);
+    }
+
+    window.__tempPlayingSong = null;
+    currentIndex = 0;
+
+    savePlaylistToDisk();
+    saveLibraryToDisk();
+    renderPlaylist();
+    if (typeof renderHomeScreen === 'function') renderHomeScreen();
+
+if (navigator.vibrate) navigator.vibrate(15);
+
+    updatePlayerPlusButton(song, true);
+    showTempMessage('Added to library');
+}
+
+/* =================  ALL-IN-ONE ARTIST PROFILE & PICKER ================= */
+function closeArtistProfile() {
+    const overlay = document.getElementById('artist-profile-overlay');
+    if (!overlay) return;
+    overlay.style.transform = 'translateY(100%)';
+    setTimeout(() => overlay.remove(), 340);
+}
+
+function parseArtistList(rawArtistName) {
+    if (!rawArtistName) return [];
+    const seen = new Set();
+    return rawArtistName
+        .split(/,|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bx\b/i)
+        .map(name => name.trim())
+        .filter(name => {
+            if (!name || name.length < 2) return false;
+            if (/cloud\s*source|unknown|local\s*storage|google\s*drive|ready to play/i.test(name)) return false;
+            const low = name.toLowerCase();
+            if (seen.has(low)) return false;
+            seen.add(low);
+            return true;
+        });
+}
+
+function showArtistPickerPopup(artists) {
+    const old = document.getElementById('artist-picker-overlay');
+    if (old) old.remove();
+
+    // Invisible click-outside catcher (NO blur, NO dark background!)
+    const overlay = document.createElement('div');
+    overlay.id = 'artist-picker-overlay';
+    overlay.style.cssText = `
+        position: fixed;
+        inset: 0;
+        z-index: 2147482999;
+        background: transparent;
+    `;
+
+    // Find artist text position so the popup floats right next to it
+    const anchor = document.getElementById('player-artist');
+    const rect = anchor ? anchor.getBoundingClientRect() : null;
+
+    const card = document.createElement('div');
+    card.style.cssText = `
+        position: fixed;
+        min-width: 195px;
+        max-width: 240px;
+        left: ${rect ? Math.max(14, Math.min(rect.left, window.innerWidth - 220)) : (window.innerWidth / 2 - 110)}px;
+        ${rect && rect.top > 240
+            ? `bottom: ${window.innerHeight - rect.top + 10}px; transform-origin: left bottom;`
+            : `top: ${rect ? rect.bottom + 10 : window.innerHeight / 2 - 80}px; transform-origin: left top;`
+        }
+        background: rgba(255, 255, 255, 0.01);
+        backdrop-filter: blur(08px) saturate(210%);
+        -webkit-backdrop-filter: blur(28px) saturate(210%);
+        border: 0.5px solid rgba(255, 255, 255, 0.35);
+        border-radius: 24px;
+        box-shadow:
+            0 18px 42px rgba(0, 0, 0, 0.45),
+            inset 0 1px 0 rgba(255, 255, 255, 0.42),
+            inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+        overflow: hidden;
+        opacity: 0;
+        transform: scale(0.86);
+        transition: opacity 0.18s ease, transform 0.24s cubic-bezier(0.22, 1.3, 0.36, 1);
+    `;
+
+    const header = document.createElement('div');
+    header.style.cssText = `
+        padding: 9px 14px 7px;
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.4px;
+        color: rgba(255, 255, 255, 0.65);
+        border-bottom: 0.5px solid rgba(255, 255, 255, 0.16);
+    `;
+    header.textContent = 'Select Artist';
+    card.appendChild(header);
+
+    artists.forEach((artistName, idx) => {
+        const row = document.createElement('div');
+        row.style.cssText = `
+            padding: 11px 14px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            color: #fff;
+            font-size: 14.5px;
+            font-weight: 600;
+            cursor: pointer;
+            text-shadow: 0 1px 2px rgba(0,0,0,0.35);
+            border-bottom: ${idx < artists.length - 1 ? '0.5px solid rgba(255,255,255,0.14)' : 'none'};
+            transition: background 0.15s ease;
+        `;
+        row.innerHTML = `
+            <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${artistName}</span>
+            <i class="fas fa-chevron-right" style="font-size:11px;color:rgba(255,255,255,0.65);margin-left:12px;"></i>
+        `;
+        row.onmouseenter = () => row.style.background = 'rgba(255,255,255,0.12)';
+        row.onmouseleave = () => row.style.background = 'transparent';
+        row.onclick = (e) => {
+            e.stopPropagation();
+            overlay.remove();
+            launchArtistOverlay(artistName);
+        };
+        card.appendChild(row);
+    });
+
+    // Bahar kahin bhi tap karne par band ho jayega
+    overlay.onclick = () => overlay.remove();
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    requestAnimationFrame(() => {
+        card.style.opacity = '1';
+        card.style.transform = 'scale(1)';
+    });
+}
+
+
+function launchArtistOverlay(artistName) {
+    closeArtistProfile();
+    console.log("Opening artist profile:", artistName);
+
+    const overlay = document.createElement('div');
+    overlay.id = 'artist-profile-overlay';
+    overlay.style.cssText = `
+        position: fixed; inset: 0; z-index: 2147483000;
+        background: #000; transform: translateY(100%);
+        transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+    `;
+
+    const iframe = document.createElement('iframe');
+    iframe.id = 'artist-profile-iframe';
+    iframe.src = `./artist.html?artist=${encodeURIComponent(artistName)}&embedded=1`;
+    iframe.style.cssText = 'width:100%;height:100%;border:none;background:#000;';
+    overlay.appendChild(iframe);
+
+
+    document.body.appendChild(overlay);
+    requestAnimationFrame(() => {
+        overlay.style.transform = 'translateY(0)';
+    });
+}
+
+function openArtistProfile(rawArtistName) {
+    const artists = parseArtistList(rawArtistName);
+    console.log("Artist tapped:", rawArtistName, "-> parsed:", artists);
+
+    if (artists.length === 0) {
+        if (typeof showTempMessage === 'function') showTempMessage('Artist profile not available');
+        return;
+    }
+    if (artists.length === 1) {
+        launchArtistOverlay(artists[0]);
+        return;
+    }
+    showArtistPickerPopup(artists);
+}
+
+// Event delegation: Hamesha kaam karega chahe DOM refresh ho ya song change ho
+document.addEventListener('click', (e) => {
+    const artistEl = e.target.closest('#player-artist');
+    if (!artistEl) return;
+    e.stopPropagation();
+    const name = artistEl.innerText.trim();
+    if (name) openArtistProfile(name);
+});
+
+// Listen for Back & Play messages from artist.html
+window.addEventListener('message', (e) => {
+    if (!e.data || typeof e.data !== 'object') return;
+    if (e.data.type === 'CLOSE_ARTIST_PROFILE') {
+        closeArtistProfile();
+    }
+
+    if (e.data.type === 'GO_HOME_FROM_ARTIST') {
+        closeArtistProfile();
+        if (typeof switchTab === 'function') switchTab('home');
+        return;
+    }
+    if (e.data.type === 'ARTIST_TOGGLE_PLAY') {
+        if (typeof togglePlay === 'function') togglePlay();
+        else if (typeof audio !== 'undefined') audio.paused ? audio.play() : audio.pause();
+        setTimeout(syncStateToArtistIframe, 80);
+        return;
+    }
+    if (e.data.type === 'ARTIST_NEXT_SONG') {
+        if (typeof window.nextSong === 'function') window.nextSong();
+        setTimeout(syncStateToArtistIframe, 180);
+        return;
+    }
+
+    if (e.data.type === 'PLAY_ARTIST_SONG' && e.data.song) {
+        const s = e.data.song;
+        const normalizeSong = (item) => ({
+            name: item.name,
+            artist: item.artist,
+            url: item.url,
+            img: item.img || (typeof defaultImg !== 'undefined' ? defaultImg : ''),
+            isHybrid: true,
+            hybridSource: 'JioSaavn 320k',
+            saavnId: item.id || item.saavnId || ''
+        });
+
+        const songObj = normalizeSong(s);
+
+        // Agar artist.html se poori song list aayi hai toh Artist Queue set karo
+        if (Array.isArray(e.data.queue) && e.data.queue.length > 0) {
+            window._activeArtistQueue = e.data.queue.map(normalizeSong).filter(x => x.url);
+            window._activeArtistName = e.data.artistName || s.artist.split(',')[0].trim();
+            window._activeArtistQueueIdx = window._activeArtistQueue.findIndex(x => x.url === songObj.url);
+            if (window._activeArtistQueueIdx === -1) window._activeArtistQueueIdx = 0;
+
+            playerQueueMode = 'artist';
+            localStorage.setItem('player_queue_mode', 'artist');
+            if (typeof updatePlayerModeButtonUI === 'function' && typeof findPlayerModeButton === 'function') {
+                updatePlayerModeButtonUI(findPlayerModeButton());
+            }
+        }
+
+                if (typeof playSelectedCloudSong === 'function') {
+            playSelectedCloudSong(songObj);
+            if (typeof renderAppleQueueDrawer === 'function') renderAppleQueueDrawer();
+            if (typeof syncStateToArtistIframe === 'function') {
+                setTimeout(syncStateToArtistIframe, 120);
+            }
+        }
+
+    }
+});
+
+function syncStateToArtistIframe() {
+    const iframe = document.getElementById('artist-profile-iframe');
+    if (!iframe || !iframe.contentWindow) return;
+    const curr = typeof getCurrentlyPlayingSong === 'function' ? getCurrentlyPlayingSong() : null;
+    const isPlaying = typeof audio !== 'undefined' ? !audio.paused : false;
+    iframe.contentWindow.postMessage({
+        type: 'SYNC_PLAYER_STATE',
+        song: curr ? { name: curr.name, artist: curr.artist, url: curr.url, img: curr.img } : null,
+        isPlaying
+    }, '*');
+}
+setInterval(syncStateToArtistIframe, 1000);
+
+
+
+
+
+
+
     }
 }, 500);  
