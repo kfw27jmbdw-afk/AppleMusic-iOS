@@ -1,13 +1,19 @@
-// Native AVFoundation AudioBridge (sirf IPA app mein kaam karega)
-const NativeAudio = window.Capacitor?.Plugins?.AudioBridge;
+// Native AVFoundation AudioBridge (Debug toast ke saath)
+function getNativeAudio() {
+  return window.Capacitor?.Plugins?.AudioBridge || null;
+}
 
 function playWithNativeMix(url, crossfade = 4.0, startAt = 3.0) {
-  if (NativeAudio) {
-    NativeAudio.playMix({ url, crossfade, startAt });
+  const plugin = getNativeAudio();
+  if (plugin) {
+    if (typeof showTempMessage === 'function') showTempMessage(" Native AVFoundation Active");
+    plugin.playMix({ url, crossfade, startAt });
     return true;
   }
+  if (typeof showTempMessage === 'function') showTempMessage("⚠️ Fallback: Web Audio (No Bridge)");
   return false;
 }
+
 
 function pauseNativeAudio() {
   if (NativeAudio) NativeAudio.pause();
