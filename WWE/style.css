@@ -679,39 +679,28 @@ body {
     height: 50px !important;
     border-radius: 6px !important;
 }
-/* Search results ko forcefully dikhane ke liye */
-#global-search-results {
-    padding-bottom: 20px;
-}
-
+/* Search results ko full-screen bina kisi cut ke dikhane ke liye */
 #global-search-results {
     position: fixed !important;
-    bottom: 85px !important; /* Bottom tabs (75px) + 10px gap */
-    left: 10px !important;
-    right: 10px !important;
-    width: calc(100% - 20px) !important;
-    background: rgba(28, 28, 30, 0.98) !important; /* Apple Dark Grey */
-    backdrop-filter: blur(20px); /* Premium look */
-    z-index: 20000 !important;
-    max-height: 60vh;
-    overflow-y: auto;
-    border-radius: 20px !important; /* Charo taraf se rounded */
-    border: 1px solid rgba(255, 255, 255, 0.1) !important;
-    box-shadow: 0 -15px 40px rgba(0,0,0,0.6) !important;
+    top: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding-bottom: 90px !important;
+    background: #000000 !important;
+    border-radius: 0 !important;
+    border: none !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+    box-sizing: border-box !important;
+    z-index: 19000 !important;
+    display: none;
 }
 
-#global-search-results {
-    position: fixed !important; 
-    bottom: 85px !important; /* Navigation bar ke theek upar */
-    left: 12px !important;
-    right: 12px !important;
-    width: auto !important; /* Left/Right se space lene do */
-    background: rgba(28, 28, 30, 0.98) !important;
-    backdrop-filter: blur(20px) !important;
-    z-index: 2147483647 !important; /* Maximum possible z-index */
-    border-radius: 20px !important;
-    display: none; /* JS isey handle karega */
-}
 
 /* 1. Modal ko Player Screen ke upar laane ke liye */
 /* ---  UPDATED OVERLAY SYSTEM (CLAUDE + GHOST FIX) --- */
@@ -1838,5 +1827,299 @@ html, body {
 #playlist-screen .header,
 #player-screen .top-bar {
     padding-top: calc(env(safe-area-inset-top) + 10px) !important;
+}
+
+
+
+
+/* ================= SONG MIND AI PILLS & 1-TAP EDITOR ================= */
+.sm-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  cursor: pointer;
+  transition: transform 0.15s ease, background 0.2s ease;
+  user-select: none;
+}
+.sm-tag-pill:active {
+  transform: scale(0.93);
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.sm-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.68);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: none;
+  align-items: flex-end;
+  justify-content: center;
+  z-index: 2147483647;
+}
+.sm-sheet-backdrop.active {
+  display: flex;
+}
+
+.sm-sheet {
+  width: 100%;
+  max-width: 480px;
+  background: rgba(24, 24, 28, 0.94);
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 26px 26px 0 0;
+  padding: 22px 20px 38px;
+  color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+  box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.75);
+}
+.sm-sheet-title {
+  font-size: 17px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.sm-sheet-sub {
+  font-size: 12.5px;
+  color: rgba(255, 255, 255, 0.55);
+  margin-bottom: 16px;
+}
+.sm-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: rgba(255, 255, 255, 0.5);
+  margin: 14px 0 8px;
+}
+.sm-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sm-chip {
+  padding: 8px 14px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e5e5ea;
+  cursor: pointer;
+}
+.sm-chip.selected {
+  background: #1db954;
+  color: #000000;
+  border-color: #1db954;
+}
+/* Purane bottom nav wrapper ki black patti khatam */
+nav, .bottom-nav, .nav-wrapper, .bottom-bar, footer {
+    display: none !important;
+    height: 0 !important;
+    background: transparent !important;
+}
+
+/* =================  FULL PLAYER ALIGNMENT & MARQUEE ================= */
+.song-info-area {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 14px !important;
+    width: 100% !important;
+    box-sizing: border-box !important;
+}
+
+.song-info-area .meta {
+    min-width: 0 !important;
+    flex: 1 1 auto !important;
+    overflow: hidden !important;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: center !important;
+    padding-right: 0 !important;
+    /* Smooth Apple-style fade before the + button */
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
+}
+
+.plus-action-wrapper {
+    flex: 0 0 auto !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    margin-left: 2px !important;
+}
+
+#player-title,
+#player-artist {
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    display: block !important;
+    margin: 0 !important;
+    width: max-content !important;
+    will-change: transform;
+}
+
+#player-title {
+    margin-bottom: 3px !important;
+    line-height: 1.25 !important;
+}
+
+#player-artist {
+    line-height: 1.2 !important;
+}
+
+@keyframes am-marquee-pingpong {
+    0%, 15%   { transform: translateX(0); }
+    85%, 100% { transform: translateX(calc(-1 * var(--scroll-dist, 0px))); }
+}
+
+.am-marquee-active {
+    animation: am-marquee-pingpong var(--scroll-dur, 6s) ease-in-out infinite alternate;
+}
+
+
+/* =================  YT SHORT VIDEO CANVAS ================= */
+#player-screen {
+    position: fixed;
+    overflow: hidden;
+}
+
+#canvas-yt-frame {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 118vw;
+    height: 118dvh;
+    transform: translate(-50%, -50%) scale(1.08);
+    border: none;
+    pointer-events: none; /* Single-tap play/pause controls block karne ke liye */
+    z-index: 0;
+    opacity: 0;
+    transition: opacity 0.45s ease;
+}
+
+#canvas-yt-frame.active {
+    opacity: 1;
+}
+
+#canvas-bg-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    opacity: 0;
+    background: linear-gradient(
+        to bottom,
+        rgba(0, 0, 0, 0.48) 0%,
+        rgba(0, 0, 0, 0.12) 38%,
+        rgba(0, 0, 0, 0.76) 72%,
+        rgba(0, 0, 0, 0.96) 100%
+    );
+    transition: opacity 0.45s ease;
+}
+
+#canvas-bg-scrim.active {
+    opacity: 1;
+}
+
+/* Saare player controls video ke upar rakho (position ko bina chede!) */
+#player-screen > *:not(#canvas-yt-frame):not(#canvas-mp4-video):not(#canvas-bg-scrim) {
+    z-index: 2;
+}
+
+.player-content {
+    position: relative;
+    z-index: 2;
+}
+
+
+/* Jab video canvas active ho toh static square cover art chhupa do */
+#player-screen.has-canvas .banner-container {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.35s ease;
+}
+
+/* =================  CLOUDINARY MP4 VIDEO CANVAS ================= */
+#canvas-mp4-video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    pointer-events: none;
+    z-index: 0;
+    opacity: 0;
+    transition: opacity 0.45s ease;
+}
+
+#canvas-mp4-video.active {
+    opacity: 1;
+}
+/* ================= SPOTIFY-STYLE PLUS -> GREEN TICK ANIMATION ================= */
+#like-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255, 255, 255, 0.9);
+    transition: color 0.22s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    -webkit-tap-highlight-color: transparent;
+}
+
+/* Ungli rakhte hi halka dabna (Tactile press) */
+#like-btn:active {
+    transform: scale(0.8);
+}
+
+#like-btn.in-library {
+    color: #1DB954 !important; /* Official Spotify Green */
+}
+
+/* Main elastic spin + bounce */
+@keyframes spotifyTickBounce {
+    0%   { transform: scale(0.75) rotate(-45deg); }
+    38%  { transform: scale(1.32) rotate(12deg); }
+    64%  { transform: scale(0.92) rotate(-5deg); }
+    82%  { transform: scale(1.06) rotate(2deg); }
+    100% { transform: scale(1) rotate(0deg); }
+}
+
+/* Expanding green shockwave ring */
+@keyframes spotifyRipple {
+    0% {
+        transform: scale(0.6);
+        opacity: 0.85;
+    }
+    100% {
+        transform: scale(2.15);
+        opacity: 0;
+    }
+}
+
+#like-btn.tick-pop {
+    animation: spotifyTickBounce 0.52s cubic-bezier(0.22, 1.4, 0.36, 1) forwards;
+}
+
+#like-btn.tick-pop::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: 50%;
+    border: 2px solid #1DB954;
+    pointer-events: none;
+    animation: spotifyRipple 0.52s ease-out forwards;
+}
+
+/* Untick (remove) par subtle grey shrink */
+#like-btn.tick-pop:not(.in-library)::after {
+    border-color: rgba(255, 255, 255, 0.5);
 }
 
