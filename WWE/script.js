@@ -7655,11 +7655,3 @@ function syncStateToArtistIframe() {
 }
 setInterval(syncStateToArtistIframe, 1000);
 
-
-
-
-
-
-
-    }
-}, 500);  
