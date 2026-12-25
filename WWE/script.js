@@ -7684,12 +7684,25 @@ function toggleAudioMixSetting() {
 
 let _ignoreTimeUpdateUntil = 0;
 
-// Native bridge listeners (sirf ek baar register karo)
+// --- Helper: seconds ko 0:00 format mein badalne ke liye ---
+function formatTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '0:00';
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return m + ':' + (s < 10 ? '0' : '') + s;
+}
+
+// --- Native bridge listeners (auto-next + live seek bar + live time) ---
+let _ignoreTimeUpdateUntil = 0;
+
 function setupNativeAudioListeners() {
-    const plugin = typeof getNativeAudio === 'function' ? getNativeAudio() : null;
+    const plugin = (typeof getNativeAudio === 'function' ? getNativeAudio() : null)
+        || (window.Capacitor && window.Capacitor.Plugins ? window.Capacitor.Plugins.AudioBridge : null);
+
     if (!plugin || window._nativeListenersReady) return;
     window._nativeListenersReady = true;
 
+    // 1. Auto-Next: 10s pehle mix trigger ya track end par
     plugin.addListener('autoMixTrigger', () => {
         if (typeof nextSong === 'function') nextSong();
     });
@@ -7697,33 +7710,30 @@ function setupNativeAudioListeners() {
         if (typeof nextSong === 'function') nextSong();
     });
 
-    // Progress / Drag bar live update
+    // 2. Live Seek Bar + Live Time (00:00 fix)
     plugin.addListener('timeUpdate', (data) => {
+        const current = Number(data.currentTime) || 0;
+        const duration = Number(data.duration) || 0;
+
         const bar = document.getElementById('seek-bar');
-        // Agar drag kar raha hai ya abhi-abhi seek kiya hai toh bar ko mat chhedo
+        const curEl = document.getElementById('current');
+        const durEl = document.getElementById('duration');
+
+        if (durEl && duration > 0) durEl.textContent = formatTime(duration);
+        if (curEl) curEl.textContent = formatTime(current);
+
+        // Drag karte waqt ya seek ke 1.5s baad tak bar ko mat chhedo
         if (!bar || bar._isDragging || Date.now() < _ignoreTimeUpdateUntil) return;
 
-        if (data.duration > 0) {
-            bar.max = data.duration;
-            bar.value = data.currentTime;
+        if (duration > 0) {
+            bar.max = duration;
+            bar.value = current;
         }
     });
 }
 
-// Drag Bar (Seek) helper
-function seekToTime(seconds) {
-    const t = Number(seconds);
-    // 1.5 second ke liye Swift ke purane timeUpdate ko ignore karo
-    _ignoreTimeUpdateUntil = Date.now() + 1500;
+// App load hote hi + har playMix par listener ensure karo
+setupNativeAudioListeners();
+window.addEventListener('load', setupNativeAudioListeners);
 
-    const bar = document.getElementById('seek-bar');
-    if (bar) bar.value = t;
-
-    const plugin = typeof getNativeAudio === 'function' ? getNativeAudio() : null;
-    if (plugin) {
-        plugin.seek({ time: t });
-    } else if (typeof audio !== 'undefined' && audio) {
-        audio.currentTime = t;
-    }
-}
 
