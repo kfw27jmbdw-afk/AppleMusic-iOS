@@ -1,6 +1,6 @@
 name: Build unsigned iOS IPA
 
-on:
+on: 
   workflow_dispatch:
   push:
     branches:
