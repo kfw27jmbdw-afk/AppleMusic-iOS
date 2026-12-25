@@ -76,7 +76,7 @@ jobs:
                   }
               }
 
-              @objc func playMix(_ call: CAPPluginCall) {
+                        @objc func playMix(_ call: CAPPluginCall) {
                   guard let urlStr = call.getString("url"),
                         let url = URL(string: urlStr) else {
                       call.reject("Missing URL")
@@ -92,52 +92,55 @@ jobs:
                       let newPlayer = AVPlayer(url: url)
                       newPlayer.volume = 0.0
 
-                      if startAt > 0 {
-                          let cmTime = CMTime(seconds: startAt, preferredTimescale: 1000)
-                          newPlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
-                      }
-
                       if self.isDeckAActive {
                           self.deckB = newPlayer
                       } else {
                           self.deckA = newPlayer
                       }
                       self.isDeckAActive.toggle()
-                      newPlayer.play()
 
-                      let steps = max(1, Int(fadeDuration * 20))
-                      let interval = fadeDuration / Double(steps)
-                      var currentStep = 0
-                      let oldStartVol = oldPlayer?.volume ?? 0.0
+                      let startFade = {
+                          newPlayer.play()
+                          let steps = max(1, Int(fadeDuration * 20))
+                          let interval = fadeDuration / Double(steps)
+                          var currentStep = 0
+                          let oldStartVol = oldPlayer?.volume ?? 1.0
 
-                      self.fadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
-                          currentStep += 1
-                          let progress = min(1.0, Double(currentStep) / Double(steps))
+                          self.fadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+                              currentStep += 1
+                              let progress = min(1.0, Double(currentStep) / Double(steps))
 
-                          if let old = oldPlayer {
-                              let outProgress = min(1.0, progress / 0.45)
-                              old.volume = Float(Double(oldStartVol) * pow(1.0 - outProgress, 1.8))
-                              if outProgress >= 1.0 {
-                                  old.pause()
+                              if let old = oldPlayer {
+                                  old.volume = Float(Double(oldStartVol) * (1.0 - progress))
                               }
-                          }
+                              newPlayer.volume = Float(progress)
 
-                          newPlayer.volume = Float(progress)
-
-                          if progress >= 1.0 {
-                              timer.invalidate()
-                              self?.fadeTimer = nil
-                              oldPlayer?.pause()
-                              if self?.isDeckAActive == true {
-                                  self?.deckB = nil
-                              } else {
-                                  self?.deckA = nil
+                              if progress >= 1.0 {
+                                  timer.invalidate()
+                                  self?.fadeTimer = nil
+                                  oldPlayer?.pause()
+                                  if self?.isDeckAActive == true {
+                                      self?.deckB = nil
+                                  } else {
+                                      self?.deckA = nil
+                                  }
                               }
                           }
                       }
+
+                      if startAt > 0 {
+                          let cmTime = CMTime(seconds: startAt, preferredTimescale: 1000)
+                          newPlayer.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                              DispatchQueue.main.async { startFade() }
+                          }
+                      } else {
+                          startFade()
+                      }
+
                       call.resolve(["status": "mixing"])
                   }
               }
+
 
               @objc func pause(_ call: CAPPluginCall) {
                   DispatchQueue.main.async {
