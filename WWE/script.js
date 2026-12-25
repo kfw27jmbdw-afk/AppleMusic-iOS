@@ -3015,14 +3015,19 @@ function playTemporaryOutsideSong(s) {
     if (typeof updatePlayerPlusButton === 'function') updatePlayerPlusButton(s);
 
         if (playWithNativeMix(s.url, 4.0, 3.0)) {
-        if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
-    } else {
-        audio.src = s.url;
-        audio.load();
-        audio.play()
-            .then(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(true); })
-            .catch(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(false); });
+    if (audio) {
+        audio.pause();
+        audio.src = '';
     }
+    if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
+} else {
+    audio.src = s.url;
+    audio.load();
+    audio.play()
+        .then(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(true); })
+        .catch(() => { if (typeof updatePlayIcons === 'function') updatePlayIcons(false); });
+}
+
 
 
     //  Turant naye gaane ke liye Smart Queue refresh start karo!
