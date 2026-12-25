@@ -1740,29 +1740,30 @@ SongMindEngine.ensureTag(s);
     }
 }
 
-/* =================  TOGGLE PLAY/PAUSE ================= */
 function togglePlay() {
-    if (NativeAudio) {
-        const pBtn = document.getElementById('play-btn');
-        const isCurrentlyPlaying = pBtn && pBtn.classList.contains('fa-pause');
-        if (isCurrentlyPlaying) {
-            pauseNativeAudio();
-            updatePlayIcons(false);
+    const plugin = typeof getNativeAudio === 'function' ? getNativeAudio() : null;
+    if (plugin) {
+        if (isNativePlaying) {
+            plugin.pause();
+            isNativePlaying = false;
+            if (typeof updatePlayIcons === 'function') updatePlayIcons(false);
         } else {
-            resumeNativeAudio();
-            updatePlayIcons(true);
+            plugin.resume();
+            isNativePlaying = true;
+            if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
         }
         return;
     }
     if (!audio) return;
     if (audio.paused) {
         audio.play();
-        updatePlayIcons(true);
+        if (typeof updatePlayIcons === 'function') updatePlayIcons(true);
     } else {
         audio.pause();
-        updatePlayIcons(false);
+        if (typeof updatePlayIcons === 'function') updatePlayIcons(false);
     }
 }
+
 
 
 
@@ -7665,4 +7666,64 @@ function syncStateToArtistIframe() {
     }, '*');
 }
 setInterval(syncStateToArtistIframe, 1000);
+
+// --- 10-10 Audio Mix Settings & Native Bridge Control ---
+let isAudioMixEnabled = true; // true = 10s fade + 10s start offset
+const MIX_FADE_SECONDS = 10.0;
+const MIX_START_OFFSET = 10.0;
+let isNativePlaying = false;
+
+function toggleAudioMixSetting() {
+    isAudioMixEnabled = !isAudioMixEnabled;
+    const btn = document.getElementById('mixToggleBtn');
+    if (btn) {
+        btn.textContent = isAudioMixEnabled ? 'Mix: ON (10s)' : 'Mix: OFF';
+        btn.classList.toggle('active', isAudioMixEnabled);
+    }
+}
+
+let _ignoreTimeUpdateUntil = 0;
+
+// Native bridge listeners (sirf ek baar register karo)
+function setupNativeAudioListeners() {
+    const plugin = typeof getNativeAudio === 'function' ? getNativeAudio() : null;
+    if (!plugin || window._nativeListenersReady) return;
+    window._nativeListenersReady = true;
+
+    plugin.addListener('autoMixTrigger', () => {
+        if (typeof nextSong === 'function') nextSong();
+    });
+    plugin.addListener('trackEnded', () => {
+        if (typeof nextSong === 'function') nextSong();
+    });
+
+    // Progress / Drag bar live update
+    plugin.addListener('timeUpdate', (data) => {
+        const bar = document.getElementById('seek-bar');
+        // Agar drag kar raha hai ya abhi-abhi seek kiya hai toh bar ko mat chhedo
+        if (!bar || bar._isDragging || Date.now() < _ignoreTimeUpdateUntil) return;
+
+        if (data.duration > 0) {
+            bar.max = data.duration;
+            bar.value = data.currentTime;
+        }
+    });
+}
+
+// Drag Bar (Seek) helper
+function seekToTime(seconds) {
+    const t = Number(seconds);
+    // 1.5 second ke liye Swift ke purane timeUpdate ko ignore karo
+    _ignoreTimeUpdateUntil = Date.now() + 1500;
+
+    const bar = document.getElementById('seek-bar');
+    if (bar) bar.value = t;
+
+    const plugin = typeof getNativeAudio === 'function' ? getNativeAudio() : null;
+    if (plugin) {
+        plugin.seek({ time: t });
+    } else if (typeof audio !== 'undefined' && audio) {
+        audio.currentTime = t;
+    }
+}
 
