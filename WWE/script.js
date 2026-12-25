@@ -7682,7 +7682,6 @@ function toggleAudioMixSetting() {
     }
 }
 
-let _ignoreTimeUpdateUntil = 0;
 
 // --- Helper: seconds ko 0:00 format mein badalne ke liye ---
 function formatTime(sec) {
