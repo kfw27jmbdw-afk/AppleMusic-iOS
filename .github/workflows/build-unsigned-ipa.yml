@@ -1,5 +1,5 @@
 name: Build unsigned iOS IPA
- 
+
 on: 
   workflow_dispatch:
   push:
@@ -44,7 +44,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
 
-            - name: Inject Native AVFoundation AudioBridge
+      - name: Inject Native AVFoundation AudioBridge
         run: |
           cat << 'EOF' > ios/App/App/AudioBridge.swift
           import Foundation
