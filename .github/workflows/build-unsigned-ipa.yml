@@ -44,7 +44,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST"
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
 
-      - name: Inject Native AVFoundation AudioBridge
+            - name: Inject Native AVFoundation AudioBridge
         run: |
           cat << 'EOF' > ios/App/App/AudioBridge.swift
           import Foundation
@@ -59,6 +59,7 @@ jobs:
                   CAPPluginMethod(name: "playMix", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "pause", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "resume", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "seek", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "stop", returnType: CAPPluginReturnPromise)
               ]
 
@@ -66,6 +67,11 @@ jobs:
               private var deckB: AVPlayer?
               private var isDeckAActive = true
               private var fadeTimer: Timer?
+              private var timeObserver: Any?
+              private var endObserver: NSObjectProtocol?
+              private var isMixTriggered = false
+              private var currentCrossfadeDuration: Double = 10.0
+              private var isAutoMixEnabled: Bool = true
 
               public override func load() {
                   do {
@@ -77,21 +83,35 @@ jobs:
                   }
               }
 
-                        @objc func playMix(_ call: CAPPluginCall) {
+              @objc func playMix(_ call: CAPPluginCall) {
                   guard let urlStr = call.getString("url"),
                         let url = URL(string: urlStr) else {
                       call.reject("Missing URL")
                       return
                   }
-                  let fadeDuration = call.getDouble("crossfade") ?? 4.0
-                  let startAt = call.getDouble("startAt") ?? 0.0
+                  let mixEnabled = call.getBool("mixEnabled") ?? true
+                  let fadeDuration = mixEnabled ? (call.getDouble("fadeDuration") ?? call.getDouble("crossfade") ?? 10.0) : 0.0
+                  let startAt = mixEnabled ? (call.getDouble("startOffset") ?? call.getDouble("startAt") ?? 10.0) : 0.0
+
+                  self.isAutoMixEnabled = mixEnabled
+                  self.currentCrossfadeDuration = fadeDuration
+                  self.isMixTriggered = false
 
                   DispatchQueue.main.async {
                       self.fadeTimer?.invalidate()
 
                       let oldPlayer = self.isDeckAActive ? self.deckA : self.deckB
+                      if let obs = self.timeObserver, let old = oldPlayer {
+                          old.removeTimeObserver(obs)
+                          self.timeObserver = nil
+                      }
+                      if let endObs = self.endObserver {
+                          NotificationCenter.default.removeObserver(endObs)
+                          self.endObserver = nil
+                      }
+
                       let newPlayer = AVPlayer(url: url)
-                      newPlayer.volume = 0.0
+                      newPlayer.volume = (mixEnabled && oldPlayer != nil && fadeDuration > 0) ? 0.0 : 1.0
 
                       if self.isDeckAActive {
                           self.deckB = newPlayer
@@ -100,31 +120,66 @@ jobs:
                       }
                       self.isDeckAActive.toggle()
 
+                      // Track end hone par JS ko notify karo (fallback jab Mix OFF ho)
+                      self.endObserver = NotificationCenter.default.addObserver(
+                          forName: .AVPlayerItemDidPlayToEndTime,
+                          object: newPlayer.currentItem,
+                          queue: .main
+                      ) { [weak self] _ in
+                          self?.notifyListeners("trackEnded", data: [:])
+                      }
+
+                      // Progress bar + 10-second Auto-Mix trigger
+                      let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
+                      self.timeObserver = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak newPlayer] time in
+                          guard let self = self, let player = newPlayer, let item = player.currentItem else { return }
+                          let current = CMTimeGetSeconds(time)
+                          let duration = CMTimeGetSeconds(item.duration)
+                          if duration.isFinite && duration > 0 {
+                              self.notifyListeners("timeUpdate", data: ["currentTime": current, "duration": duration])
+
+                              if self.isAutoMixEnabled && !self.isMixTriggered && (duration - current) <= self.currentCrossfadeDuration {
+                                  self.isMixTriggered = true
+                                  self.notifyListeners("autoMixTrigger", data: [:])
+                              }
+                          }
+                      }
+
                       let startFade = {
                           newPlayer.play()
-                          let steps = max(1, Int(fadeDuration * 20))
-                          let interval = fadeDuration / Double(steps)
-                          var currentStep = 0
-                          let oldStartVol = oldPlayer?.volume ?? 1.0
+                          if mixEnabled && oldPlayer != nil && fadeDuration > 0 {
+                              let steps = max(1, Int(fadeDuration * 20))
+                              let interval = fadeDuration / Double(steps)
+                              var currentStep = 0
+                              let oldStartVol = oldPlayer?.volume ?? 1.0
 
-                          self.fadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
-                              currentStep += 1
-                              let progress = min(1.0, Double(currentStep) / Double(steps))
+                              self.fadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
+                                  currentStep += 1
+                                  let progress = min(1.0, Double(currentStep) / Double(steps))
 
-                              if let old = oldPlayer {
-                                  old.volume = Float(Double(oldStartVol) * (1.0 - progress))
-                              }
-                              newPlayer.volume = Float(progress)
-
-                              if progress >= 1.0 {
-                                  timer.invalidate()
-                                  self?.fadeTimer = nil
-                                  oldPlayer?.pause()
-                                  if self?.isDeckAActive == true {
-                                      self?.deckB = nil
-                                  } else {
-                                      self?.deckA = nil
+                                  if let old = oldPlayer {
+                                      old.volume = Float(Double(oldStartVol) * (1.0 - progress))
                                   }
+                                  newPlayer.volume = Float(progress)
+
+                                  if progress >= 1.0 {
+                                      timer.invalidate()
+                                      self?.fadeTimer = nil
+                                      oldPlayer?.pause()
+                                      if self?.isDeckAActive == true {
+                                          self?.deckB = nil
+                                      } else {
+                                          self?.deckA = nil
+                                      }
+                                  }
+                              }
+                          } else {
+                              oldPlayer?.pause()
+                              newPlayer.volume = 1.0
+                              if self.isDeckAActive {
+                                  self.deckB = nil
+                              } else {
+                                  self.deckA = nil
                               }
                           }
                       }
@@ -142,7 +197,6 @@ jobs:
                   }
               }
 
-
               @objc func pause(_ call: CAPPluginCall) {
                   DispatchQueue.main.async {
                       (self.isDeckAActive ? self.deckA : self.deckB)?.pause()
@@ -157,6 +211,15 @@ jobs:
                   }
               }
 
+              @objc func seek(_ call: CAPPluginCall) {
+                  let time = call.getDouble("time") ?? 0.0
+                  DispatchQueue.main.async {
+                      let cmTime = CMTime(seconds: time, preferredTimescale: 1000)
+                      (self.isDeckAActive ? self.deckA : self.deckB)?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero)
+                      call.resolve()
+                  }
+              }
+
               @objc func stop(_ call: CAPPluginCall) {
                   DispatchQueue.main.async {
                       self.fadeTimer?.invalidate()
@@ -167,6 +230,7 @@ jobs:
               }
           }
           EOF
+
 
       - name: Register AudioBridgePlugin in Xcode project
         run: |
