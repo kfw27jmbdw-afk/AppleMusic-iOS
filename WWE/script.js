@@ -3015,7 +3015,8 @@ function playTemporaryOutsideSong(s) {
         // Set the + button state (white '+' since it's NOT in library yet)
     if (typeof updatePlayerPlusButton === 'function') updatePlayerPlusButton(s);
 
-        if (playWithNativeMix(s.url, 4.0, 3.0)) {
+        if (playWithNativeMix(s.url, 10.0, 10.0)) {
+
     if (audio) {
         audio.pause();
         audio.src = '';
@@ -7682,7 +7683,6 @@ function toggleAudioMixSetting() {
     }
 }
 
-
 // --- Helper: seconds ko 0:00 format mein badalne ke liye ---
 function formatTime(sec) {
     if (!Number.isFinite(sec) || sec < 0) return '0:00';
@@ -7692,7 +7692,9 @@ function formatTime(sec) {
 }
 
 // --- Native bridge listeners (auto-next + live seek bar + live time) ---
+
 let _ignoreTimeUpdateUntil = 0;
+let _autoCutFiredForUrl = '';
 
 function setupNativeAudioListeners() {
     const plugin = (typeof getNativeAudio === 'function' ? getNativeAudio() : null)
@@ -7709,7 +7711,7 @@ function setupNativeAudioListeners() {
         if (typeof nextSong === 'function') nextSong();
     });
 
-    // 2. Live Seek Bar + Live Time (00:00 fix)
+    // 2. Live Seek Bar + Live Time + End ke 10s pehle Auto-Next fallback
     plugin.addListener('timeUpdate', (data) => {
         const current = Number(data.currentTime) || 0;
         const duration = Number(data.duration) || 0;
@@ -7722,16 +7724,58 @@ function setupNativeAudioListeners() {
         if (curEl) curEl.textContent = formatTime(current);
 
         // Drag karte waqt ya seek ke 1.5s baad tak bar ko mat chhedo
-        if (!bar || bar._isDragging || Date.now() < _ignoreTimeUpdateUntil) return;
-
-        if (duration > 0) {
+        if (bar && !bar._isDragging && Date.now() >= _ignoreTimeUpdateUntil && duration > 0) {
             bar.max = duration;
             bar.value = current;
+        }
+
+        // End ke 10s pehle Auto-Next fallback
+        const activeSong = typeof getCurrentlyPlayingSong === 'function' ? getCurrentlyPlayingSong() : null;
+        const url = activeSong ? activeSong.url : '';
+        if (isAudioMixEnabled && duration > 25 && (duration - current) <= 10.0 && _autoCutFiredForUrl !== url) {
+            _autoCutFiredForUrl = url;
+            if (typeof nextSong === 'function') nextSong();
         }
     });
 }
 
-// App load hote hi + har playMix par listener ensure karo
+// --- Drag Bar (Seek) Function with Auto-Unlock ---
+let _seekUnlockTimer = null;
+
+function seekToTime(seconds) {
+    const t = Number(seconds);
+    _ignoreTimeUpdateUntil = Date.now() + 1200;
+
+    const bar = document.getElementById('seek-bar');
+    if (bar) {
+        bar.value = t;
+        // Agar iOS par touchend miss ho jaye toh 1.2s baad khud unlock kar do
+        clearTimeout(_seekUnlockTimer);
+        _seekUnlockTimer = setTimeout(() => {
+            bar._isDragging = false;
+        }, 1200);
+    }
+
+    const curEl = document.getElementById('current');
+    if (curEl) curEl.textContent = formatTime(t);
+
+    const plugin = getNativeAudio();
+    if (plugin) {
+        plugin.seek({ time: t });
+    } else if (typeof audio !== 'undefined' && audio) {
+        audio.currentTime = t;
+    }
+}
+
+// Global touch/pointer release listener (ungli kahin bhi uthao, bar unlock hoga)
+['touchend', 'touchcancel', 'pointerup', 'pointercancel', 'mouseup'].forEach((evt) => {
+    window.addEventListener(evt, () => {
+        const bar = document.getElementById('seek-bar');
+        if (bar) bar._isDragging = false;
+    }, { passive: true });
+});
+
+
 setupNativeAudioListeners();
 window.addEventListener('load', setupNativeAudioListeners);
 
