@@ -203,6 +203,24 @@ jobs:
               f.write(data)
           print("AudioBridge.swift registered in project.pbxproj")
           PY
+      - name: Register AudioBridgePlugin in capacitor.config.json
+        run: |
+          python3 - << 'PY'
+          import json, os
+
+          cfg_path = "ios/App/App/capacitor.config.json"
+          if os.path.exists(cfg_path):
+              with open(cfg_path, "r") as f:
+                  cfg = json.load(f)
+              plist = cfg.get("packageClassList", [])
+              if "AudioBridgePlugin" not in plist:
+                  plist.append("AudioBridgePlugin")
+              cfg["packageClassList"] = plist
+              with open(cfg_path, "w") as f:
+                  json.dump(cfg, f, indent=2)
+              print("Registered AudioBridgePlugin in capacitor.config.json:", plist)
+          PY
+
 
       - name: Verify Xcode workspace
         run: |
