@@ -2123,3 +2123,38 @@ nav, .bottom-nav, .nav-wrapper, .bottom-bar, footer {
     border-color: rgba(255, 255, 255, 0.5);
 }
 
+.mixing-word-overlay {
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 16px) + 18px);
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 3.2px;
+  text-transform: uppercase;
+  color: #ffffff;
+  background: none;
+  border: none;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2147483645;
+  transition: opacity 0.4s ease;
+}
+
+.mixing-word-overlay.active {
+  animation: mixingGlowBlink 1.3s ease-in-out infinite;
+}
+
+@keyframes mixingGlowBlink {
+  0%, 100% {
+    opacity: 0.35;
+    filter: drop-shadow(0 0 4px rgba(255, 255, 255, 0.35));
+  }
+  50% {
+    opacity: 1;
+    filter:
+      drop-shadow(0 0 8px rgba(255, 255, 255, 0.95))
+      drop-shadow(0 0 18px rgba(255, 255, 255, 0.65));
+  }
+}
