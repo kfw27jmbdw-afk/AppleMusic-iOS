@@ -7791,4 +7791,93 @@ function seekToTime(seconds) {
 setupNativeAudioListeners();
 window.addEventListener('load', setupNativeAudioListeners);
 
+// ============================================================
+// MIXING WORD + 3-DOTS TOGGLE + CONDITIONAL 0:00 / 0:10 MIX
+// ============================================================
+window._isAutoMixTransition = false;
+let _mixingOffTimer = null;
+
+// 1. White MIXING word dikhane / chhupane ka helper
+function setMixingWordVisible(isOn) {
+    let el = document.getElementById('am-mixing-word');
+    if (!el) {
+        const pScreen = document.getElementById('player-screen') || document.body;
+        el = document.createElement('div');
+        el.id = 'am-mixing-word';
+        el.className = 'mixing-word-overlay';
+        el.textContent = 'MIXING';
+        pScreen.appendChild(el);
+    }
+    el.classList.toggle('active', isOn);
+}
+
+// 2. 3-Dots Menu ke andar "Audio Mix: ON/OFF" toggle auto-inject
+const _origToggleMenu = window.toggleMenu;
+window.toggleMenu = function (e) {
+    if (typeof _origToggleMenu === 'function') _origToggleMenu(e);
+
+    const menu = document.getElementById('song-options-menu');
+    if (!menu || menu.style.display !== 'block') return;
+
+    let mixItem = document.getElementById('menu-mixing-toggle-item');
+    if (!mixItem) {
+        mixItem = document.createElement('div');
+        mixItem.id = 'menu-mixing-toggle-item';
+        mixItem.className = 'menu-item';
+        mixItem.style.cssText = 'border-top: 1px solid rgba(255,255,255,0.12); margin-top: 4px; padding-top: 10px;';
+        mixItem.onclick = (ev) => {
+            ev.stopPropagation();
+            if (typeof toggleAudioMixSetting === 'function') toggleAudioMixSetting();
+            mixItem.innerHTML = `<i class="fas fa-random" style="color:${isAudioMixEnabled ? '#30d158' : '#8e8e93'}"></i> Audio Mix: ${isAudioMixEnabled ? 'ON (10s)' : 'OFF'}`;
+            if (typeof showTempMessage === 'function') {
+                showTempMessage(isAudioMixEnabled ? ' Audio Mix: ON' : ' Audio Mix: OFF');
+            }
+            if (!isAudioMixEnabled) setMixingWordVisible(false);
+        };
+        menu.appendChild(mixItem);
+    }
+    mixItem.innerHTML = `<i class="fas fa-random" style="color:${isAudioMixEnabled ? '#30d158' : '#8e8e93'}"></i> Audio Mix: ${isAudioMixEnabled ? 'ON (10s)' : 'OFF'}`;
+};
+
+// 3. Manual click = 0:00 (no mix), Queue/Auto-next = 0:10 + 10s crossfade
+playWithNativeMix = function (url, crossfade = 10.0, startAt = 10.0) {
+    const plugin = getNativeAudio();
+    if (plugin) {
+        setupNativeAudioListeners();
+
+        const useMix = isAudioMixEnabled && window._isAutoMixTransition === true;
+        window._isAutoMixTransition = false;
+
+        if (useMix) {
+            setMixingWordVisible(true);
+            clearTimeout(_mixingOffTimer);
+            _mixingOffTimer = setTimeout(() => setMixingWordVisible(false), (crossfade + 0.3) * 1000);
+        } else {
+            clearTimeout(_mixingOffTimer);
+            setMixingWordVisible(false);
+        }
+
+        plugin.playMix({
+            url,
+            crossfade: useMix ? crossfade : 0,
+            fadeDuration: useMix ? crossfade : 0,
+            startAt: useMix ? startAt : 0,
+            startOffset: useMix ? startAt : 0,
+            mixEnabled: useMix
+        });
+        isNativePlaying = true;
+        return true;
+    }
+    return false;
+};
+
+// 4. Auto-mix trigger: next song ko signal do ki woh queue se aa raha hai
+triggerAutoMixNext = function () {
+    const now = Date.now();
+    if (now - _lastAutoMixAt < 4000) return;
+    _lastAutoMixAt = now;
+
+    window._isAutoMixTransition = true;
+    if (typeof nextSong === 'function') nextSong();
+};
 
