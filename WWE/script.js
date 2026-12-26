@@ -7695,6 +7695,16 @@ function formatTime(sec) {
 
 let _ignoreTimeUpdateUntil = 0;
 let _autoCutFiredForUrl = '';
+let _lastAutoMixAt = 0; // Cooldown lock: double trigger ko rokne ke liye
+
+function triggerAutoMixNext() {
+    const now = Date.now();
+    // Agar pichle 4 second ke andar pehle hi auto-next trigger ho chuka hai toh ignore karo
+    if (now - _lastAutoMixAt < 4000) return;
+    _lastAutoMixAt = now;
+
+    if (typeof nextSong === 'function') nextSong();
+}
 
 function setupNativeAudioListeners() {
     const plugin = (typeof getNativeAudio === 'function' ? getNativeAudio() : null)
@@ -7703,15 +7713,15 @@ function setupNativeAudioListeners() {
     if (!plugin || window._nativeListenersReady) return;
     window._nativeListenersReady = true;
 
-    // 1. Auto-Next: 10s pehle mix trigger ya track end par
+    // 1. Auto-Next: Swift ke events (ab cooldown lock ke saath!)
     plugin.addListener('autoMixTrigger', () => {
-        if (typeof nextSong === 'function') nextSong();
+        triggerAutoMixNext();
     });
     plugin.addListener('trackEnded', () => {
-        if (typeof nextSong === 'function') nextSong();
+        triggerAutoMixNext();
     });
 
-    // 2. Live Seek Bar + Live Time + End ke 10s pehle Auto-Next fallback
+    // 2. Live Seek Bar + Live Time (fallback auto-next ab sirf tab chalega jab Swift miss kare)
     plugin.addListener('timeUpdate', (data) => {
         const current = Number(data.currentTime) || 0;
         const duration = Number(data.duration) || 0;
@@ -7723,21 +7733,23 @@ function setupNativeAudioListeners() {
         if (durEl && duration > 0) durEl.textContent = formatTime(duration);
         if (curEl) curEl.textContent = formatTime(current);
 
-        // Drag karte waqt ya seek ke 1.5s baad tak bar ko mat chhedo
+        // Drag karte waqt ya seek ke baad bar ko mat chhedo
         if (bar && !bar._isDragging && Date.now() >= _ignoreTimeUpdateUntil && duration > 0) {
             bar.max = duration;
             bar.value = current;
         }
 
-        // End ke 10s pehle Auto-Next fallback
+        // JS Fallback: 10s ki jagah 9.2s par rakha hai taaki pehle Swift ko 0.8s ka clean chance mile
         const activeSong = typeof getCurrentlyPlayingSong === 'function' ? getCurrentlyPlayingSong() : null;
         const url = activeSong ? activeSong.url : '';
-        if (isAudioMixEnabled && duration > 25 && (duration - current) <= 10.0 && _autoCutFiredForUrl !== url) {
+        if (isAudioMixEnabled && duration > 35 && (duration - current) <= 20.0 && _autoCutFiredForUrl !== url) {
+
             _autoCutFiredForUrl = url;
-            if (typeof nextSong === 'function') nextSong();
+            triggerAutoMixNext();
         }
     });
 }
+
 
 // --- Drag Bar (Seek) Function with Auto-Unlock ---
 let _seekUnlockTimer = null;
