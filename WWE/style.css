@@ -106,8 +106,8 @@ body {
 }
 
 
-#player-screen.minimized { 
-    transform: translateY(100%) scale(0.5); 
+#player-screen.minimized {
+    transform: translate3d(0, 100%, 0) scale(0.92);
     opacity: 0; 
     pointer-events: none; /* Piche touch kaam karega */
 }
@@ -237,6 +237,11 @@ body {
 
 .controls-wrapper { width: 100%; padding-bottom: 130px; }
 #seek-bar { width: 100%; accent-color: #fff; margin-bottom: 10px; cursor: pointer; }
+#seek-bar {
+  position: relative;
+  z-index: 10;
+  touch-action: pan-x;
+}
 .time-stamps { display: flex; justify-content: space-between; font-size: 12px; color: #b3b3b3; }
 
 .main-controls { display: flex; justify-content: space-around; align-items: center; margin-top: 20px; }
@@ -2157,4 +2162,117 @@ nav, .bottom-nav, .nav-wrapper, .bottom-bar, footer {
       drop-shadow(0 0 8px rgba(255, 255, 255, 0.95))
       drop-shadow(0 0 18px rgba(255, 255, 255, 0.65));
   }
+}
+
+/* ===== FULLSCREEN LYRICS PREVIEW ===== */
+#synced-lyrics-view.lyrics-fullscreen {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    max-height: none !important;
+    margin: 0 !important;
+    border-radius: 0 !important;
+    background: #000000 !important;
+    z-index: 2147483500 !important;
+    padding: calc(env(safe-area-inset-top, 0px) + 76px) 24px calc(env(safe-area-inset-bottom, 0px) + 40px) !important;
+    box-sizing: border-box !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+}
+
+#synced-lyrics-view.lyrics-fullscreen .lyric-line {
+    font-size: 24px !important;
+    line-height: 1.45 !important;
+    font-weight: 800 !important;
+    padding: 12px 0 !important;
+    text-align: left !important;
+}
+
+#synced-lyrics-view.lyrics-fullscreen .lyric-line.active {
+    font-size: 27px !important;
+}
+
+#lyrics-fs-header {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    z-index: 2147483501;
+    display: none;
+    align-items: center;
+    gap: 12px;
+    padding: calc(env(safe-area-inset-top, 0px) + 14px) 18px 14px;
+    background: linear-gradient(to bottom, rgba(0,0,0,0.96) 55%, transparent);
+    color: #fff;
+    box-sizing: border-box;
+}
+#lyrics-fs-header.show { display: flex; }
+#lyrics-fs-header img { width: 44px; height: 44px; border-radius: 8px; object-fit: cover; flex-shrink: 0; }
+#lyrics-fs-header .fs-meta { flex: 1; min-width: 0; }
+#lyrics-fs-header .fs-title { font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#lyrics-fs-header .fs-artist { font-size: 13px; color: rgba(255,255,255,0.65); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#lyrics-fs-close {
+    width: 36px; height: 36px; border-radius: 50%; border: none;
+    background: rgba(255,255,255,0.16); color: #fff; font-size: 16px; cursor: pointer; flex-shrink: 0;
+}
+
+/* ===== LYRICS FIX: plain flow + Apple Music fullscreen ===== */
+#lyrics-scroller.plain-lyrics { position: static !important; }
+#synced-lyrics-view.plain-lyrics-mode { overflow-y: auto !important; max-height: 110px; }
+#lyrics-scroller.plain-lyrics .lyric-line.plain-line {
+    position: static !important; opacity: 1 !important; visibility: visible !important;
+    transform: none !important; animation: none !important;
+    font-size: 17px; line-height: 1.45; padding: 3px 0; margin: 0; max-width: 100%;
+}
+#synced-lyrics-view.lyrics-fullscreen { background: #111 !important; padding-top: calc(env(safe-area-inset-top,0px) + 92px) !important; }
+#synced-lyrics-view.lyrics-fullscreen::before {
+    content: ''; position: fixed; inset: -60px; z-index: -1;
+    background-image: var(--lyrics-bg, none); background-size: cover; background-position: center;
+    filter: blur(60px) saturate(1.4) brightness(0.55); transform: scale(1.2);
+}
+#synced-lyrics-view.lyrics-fullscreen .lyrics-wrapper { padding-bottom: 45vh; }
+#synced-lyrics-view.lyrics-fullscreen .lyric-line {
+    position: static !important; visibility: visible !important; transform: none !important;
+    animation: none !important; opacity: 0.38 !important; color: #fff;
+    font-size: 28px !important; line-height: 1.35 !important; font-weight: 800 !important;
+    padding: 10px 0 !important; margin: 0; max-width: 100%;
+    transition: opacity .45s ease, transform .45s ease; transform-origin: left center;
+}
+#synced-lyrics-view.lyrics-fullscreen .lyric-line.active { opacity: 1 !important; font-size: 28px !important; }
+#synced-lyrics-view.lyrics-fullscreen.plain-lyrics-mode { max-height: none !important; }
+#synced-lyrics-view.lyrics-fullscreen .lyric-line.plain-line { opacity: 0.92 !important; }
+
+/* ================= LANDSCAPE MAXIMIZE PLAYER: HALF QUEUE + HALF CONTROLS ================= */
+@media screen and (orientation: landscape) and (max-height: 500px) {
+    /* Right half: controls waisa hi (lyrics + info + seek + buttons) */
+    #player-screen .player-content {
+        grid-template-columns: 1fr !important;
+        grid-template-rows: 1fr auto auto !important;
+        width: 50vw !important;
+        margin-left: 50vw !important;
+        padding: 12px 26px 12px 22px !important;
+        column-gap: 0 !important;
+    }
+    #player-screen .banner-container { display: none !important; }
+    #player-screen #synced-lyrics-view { grid-column: 1 !important; grid-row: 1 !important; max-height: 42vh !important; }
+    #player-screen .song-info-area { grid-column: 1 !important; grid-row: 2 !important; }
+    #player-screen .controls-wrapper { grid-column: 1 !important; grid-row: 3 !important; }
+    #player-screen .main-controls { margin-bottom: 8px !important; }
+    /* Top bar (minimize + 3 dots) right half ke upar */
+    #player-screen .top-bar {
+        display: flex !important;
+        width: 50vw !important;
+        margin-left: 50vw !important;
+        padding: 10px 26px 0 22px !important;
+        box-sizing: border-box !important;
+    }
+    /* Left half: queue drawer khula */
+    #am-queue-drawer.am-landscape-half {
+        left: 0 !important;
+        right: auto !important;
+        top: 0 !important;
+        bottom: 0 !important;
+        width: 50vw !important;
+        border-right: 0.5px solid rgba(255,255,255,0.14) !important;
+        box-sizing: border-box !important;
+    }
 }
