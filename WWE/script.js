@@ -8474,3 +8474,325 @@ function syncLandscapeQueue() {
         };
     }
 })();
+
+/* ============================================================================
+   SOUND ENGINE — EQ PRESETS + VOLUME NORMALIZATION (2026-12-29)
+   Search: SOUND ENGINE
+   - 5-band EQ (60 / 230 / 910 / 3600 / 14000 Hz), presets: Clarity (DEFAULT, vocal focus), Bass+ (Improved Bass, secondary), Flat
+   - Volume normalization: slow loudness AGC + gentle compressor (no pumping,
+     no clipping from bass boost). Learned gain per song is cached.
+   - Safety: graph is created only after a song actually starts playing with
+     crossOrigin='anonymous' (proves the stream allows CORS, so routing it
+     through WebAudio cannot silence it). JioSaavn / Cloudinary / Audius
+     streams all send Access-Control-Allow-Origin: * (verified 2026-12-29).
+     Blob / local / Drive / offline-cache songs are same-origin, always safe.
+   - If a stream ever fails CORS load before the graph exists, playback falls
+     back to direct (no EQ) automatically. Sound Engine OFF = flat + unity
+     gain now, and no graph at all on next app open.
+   - Native Capacitor AudioBridge path is left untouched (web element only).
+   Manual tweak: preset dB values are in AM_EQ_PRESETS below.
+   ============================================================================ */
+(function initAmSoundEngine() {
+    var AM_EQ_FREQS = [60, 230, 910, 3600, 14000];
+    var AM_EQ_TYPES = ['lowshelf', 'peaking', 'peaking', 'peaking', 'highshelf'];
+    var AM_EQ_PRESETS = {
+        flat:    { gains: [0, 0, 0, 0, 0],          preamp: 1.0 },
+        bass:    { gains: [3.5, -1.5, 0.5, 2, 2],   preamp: 0.85 }, // Improved Bass (2026-12-29): refined, not full bass boost — moderate low shelf, low-mid cut for no muddiness, clarity highs
+        clarity: { gains: [-2, -2, 2.5, 5, 4],   preamp: 0.78 } // Clarity DEFAULT (2026-12-29): vocal focus — low-mid mud cut (230Hz), presence (3.6kHz) + air (14kHz), halka bass trim
+    };
+    var AM_TARGET_RMS = 0.20;   // normalization target loudness
+    var AM_GAIN_MIN = 0.55;
+    var AM_GAIN_MAX = 1.75;
+
+    function lsGet(k, d) { try { var v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } }
+    function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+    var state = {
+        engineOn: lsGet('am_sound_engine', 'on') !== 'off',
+        // Default = Clarity. Saved value sirf tab hota hai jab user ne khud preset tap kiya ho
+        // (amSetEqPreset likhta hai), isliye purana default-bass user apne aap Clarity par aa jayega,
+        // aur jisne khud Bass+/Flat chuna tha uski choice barkarar rahegi.
+        preset: AM_EQ_PRESETS[lsGet('am_eq_preset', 'clarity')] ? lsGet('am_eq_preset', 'clarity') : 'clarity',
+        normalize: lsGet('am_normalize', 'on') !== 'off',
+        ctx: null, source: null, filters: [], preamp: null,
+        normGain: null, comp: null, analyser: null,
+        graphReady: false, agcTimer: null, agcTicks: 0,
+        currentGain: 0.9, lastSrcKey: null, errorRetriedFor: null
+    };
+
+    function getAudioEl() { return document.getElementById('main-audio'); }
+    function nativePluginActive() {
+        try { return !!(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.AudioBridge); }
+        catch (e) { return false; }
+    }
+    function srcIsGraphSafe(el) {
+        var src = el.currentSrc || el.src || '';
+        if (!src) return false;
+        if (src.indexOf('blob:') === 0 || src.indexOf('data:') === 0) return true;
+        try {
+            var u = new URL(src, location.href);
+            if (u.origin === location.origin) return true;
+        } catch (e) { return true; }
+        // Cross-origin stream: safe only if it was loaded in CORS mode and
+        // reached 'playing' (load would have failed otherwise).
+        return el.crossOrigin === 'anonymous';
+    }
+    function srcKey(src) { return (src || '').split('?')[0].slice(-140); }
+
+    function loadGainCache() {
+        try { return JSON.parse(lsGet('am_loudness_cache', '{}')) || {}; } catch (e) { return {}; }
+    }
+    function saveLearnedGain() {
+        if (!state.lastSrcKey || state.agcTicks < 10 || !state.normalize) return;
+        var cache = loadGainCache();
+        cache[state.lastSrcKey] = Math.round(state.currentGain * 1000) / 1000;
+        var keys = Object.keys(cache);
+        if (keys.length > 200) delete cache[keys[0]];
+        lsSet('am_loudness_cache', JSON.stringify(cache));
+    }
+
+    function applyPresetToFilters() {
+        if (!state.graphReady) return;
+        var p = state.engineOn ? AM_EQ_PRESETS[state.preset] : AM_EQ_PRESETS.flat;
+        var t = state.ctx.currentTime;
+        state.filters.forEach(function (f, i) {
+            f.gain.setTargetAtTime(p.gains[i], t, 0.05);
+        });
+        state.preamp.gain.setTargetAtTime(p.preamp, t, 0.05);
+        if (!state.engineOn || !state.normalize) {
+            state.currentGain = 1;
+            state.normGain.gain.setTargetAtTime(1, t, 0.1);
+        }
+        // Compressor: gentle glue when engine on, transparent when off.
+        state.comp.threshold.setTargetAtTime(state.engineOn ? -8 : 0, t, 0.05);
+        state.comp.ratio.setTargetAtTime(state.engineOn ? 6 : 1, t, 0.05);
+    }
+
+    function createGraph(el) {
+        if (state.graphReady || !state.engineOn || nativePluginActive()) return;
+        var AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        try {
+            state.ctx = new AC();
+            state.source = state.ctx.createMediaElementSource(el);
+            var node = state.source;
+            state.filters = AM_EQ_FREQS.map(function (freq, i) {
+                var f = state.ctx.createBiquadFilter();
+                f.type = AM_EQ_TYPES[i];
+                f.frequency.value = freq;
+                f.Q.value = 1;
+                f.gain.value = 0;
+                node.connect(f);
+                node = f;
+                return f;
+            });
+            state.preamp = state.ctx.createGain();
+            node.connect(state.preamp);
+            state.analyser = state.ctx.createAnalyser();
+            state.analyser.fftSize = 2048;
+            state.preamp.connect(state.analyser); // loudness tap (pre-normalization)
+            state.normGain = state.ctx.createGain();
+            state.normGain.gain.value = state.currentGain;
+            state.preamp.connect(state.normGain);
+            state.comp = state.ctx.createDynamicsCompressor();
+            state.comp.knee.value = 18;
+            state.comp.attack.value = 0.004;
+            state.comp.release.value = 0.24;
+            state.normGain.connect(state.comp);
+            state.comp.connect(state.ctx.destination);
+            state.graphReady = true;
+            applyPresetToFilters();
+            startAgc(el);
+            console.log('SOUND ENGINE: graph ready, preset=' + state.preset + ', normalize=' + state.normalize);
+        } catch (e) {
+            console.warn('SOUND ENGINE: graph failed, direct playback continues', e);
+            state.graphReady = false;
+        }
+    }
+
+    function measureRms() {
+        if (!state.analyser) return 0;
+        var buf = new Uint8Array(state.analyser.fftSize);
+        state.analyser.getByteTimeDomainData(buf);
+        var sum = 0;
+        for (var i = 0; i < buf.length; i++) {
+            var v = (buf[i] - 128) / 128;
+            sum += v * v;
+        }
+        return Math.sqrt(sum / buf.length);
+    }
+
+    // Pure AGC step (also unit-tested): loud songs come down fast, quiet
+    // songs come up slowly, so volume never pumps.
+    function agcStep(gain, rms) {
+        if (rms < 0.015) return gain; // silence / intro: hold
+        var desired = Math.min(AM_GAIN_MAX, Math.max(AM_GAIN_MIN, AM_TARGET_RMS / rms));
+        var rate = desired < gain ? 0.18 : 0.05;
+        return gain + (desired - gain) * rate;
+    }
+
+    function startAgc(el) {
+        if (state.agcTimer) return;
+        state.agcTimer = setInterval(function () {
+            if (!state.graphReady || el.paused || el.ended) return;
+            if (!state.engineOn || !state.normalize) return;
+            if (el.currentTime < 2) return; // let the intro settle
+            var rms = measureRms();
+            var next = agcStep(state.currentGain, rms);
+            if (Math.abs(next - state.currentGain) > 0.001) {
+                state.currentGain = next;
+                state.normGain.gain.setTargetAtTime(next, state.ctx.currentTime, 0.12);
+            }
+            state.agcTicks++;
+        }, 300);
+    }
+
+    function onNewTrack(el) {
+        saveLearnedGain();
+        state.lastSrcKey = srcKey(el.currentSrc || el.src);
+        state.agcTicks = 0;
+        var cached = loadGainCache()[state.lastSrcKey];
+        state.currentGain = (state.engineOn && state.normalize)
+            ? (typeof cached === 'number' ? cached : 0.9)
+            : 1;
+        if (state.graphReady) {
+            state.normGain.gain.setTargetAtTime(state.currentGain, state.ctx.currentTime, 0.08);
+        }
+    }
+
+    function resumeCtx() {
+        if (state.ctx && state.ctx.state === 'suspended') state.ctx.resume().catch(function () {});
+    }
+
+    function bindAudio(el) {
+        if (!el || el.__amSoundBound) return;
+        el.__amSoundBound = true;
+        if (!state.engineOn) el.removeAttribute('crossorigin');
+        else if (!el.crossOrigin) el.crossOrigin = 'anonymous';
+
+        el.addEventListener('playing', function () {
+            resumeCtx();
+            if (state.engineOn && !state.graphReady && srcIsGraphSafe(el)) createGraph(el);
+            var key = srcKey(el.currentSrc || el.src);
+            if (key && key !== state.lastSrcKey) onNewTrack(el);
+        });
+        el.addEventListener('ended', saveLearnedGain);
+        el.addEventListener('pause', saveLearnedGain);
+        el.addEventListener('error', function () {
+            var src = el.currentSrc || el.src || '';
+            if (!src || src.indexOf('blob:') === 0 || state.errorRetriedFor === src) return;
+            state.errorRetriedFor = src;
+            if (!state.graphReady && el.crossOrigin === 'anonymous') {
+                // Stream refused CORS load: fall back to direct playback.
+                console.warn('SOUND ENGINE: CORS load failed, direct fallback for', src);
+                el.removeAttribute('crossorigin');
+                el.src = src;
+                el.load();
+                el.play().catch(function () {});
+            } else if (state.graphReady) {
+                // Graph exists: try fetching as blob so sound keeps flowing.
+                fetch(src, { mode: 'cors' }).then(function (r) {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.blob();
+                }).then(function (blob) {
+                    el.src = URL.createObjectURL(blob);
+                    el.play().catch(function () {});
+                }).catch(function () {
+                    if (typeof showTempMessage === 'function') {
+                        showTempMessage('⚠️ Is gaane par Sound Engine nahi chalega — Settings me OFF karke app reopen karo');
+                    }
+                });
+            }
+        });
+        document.addEventListener('touchend', resumeCtx, { passive: true });
+        document.addEventListener('click', resumeCtx);
+        document.addEventListener('visibilitychange', function () {
+            if (!document.hidden) resumeCtx();
+        });
+    }
+
+    function refreshSoundUI() {
+        ['flat', 'bass', 'clarity'].forEach(function (name) {
+            var btn = document.getElementById('am-eq-' + name);
+            if (!btn) return;
+            var active = state.preset === name;
+            btn.style.background = active ? '#ff3b30' : 'rgba(255,255,255,0.08)';
+            btn.style.color = active ? '#fff' : '#ccc';
+            btn.style.fontWeight = active ? 'bold' : 'normal';
+        });
+        var norm = document.getElementById('am-norm-toggle');
+        if (norm) {
+            norm.textContent = state.normalize ? 'ON' : 'OFF';
+            norm.style.background = state.normalize ? '#30d158' : 'rgba(255,255,255,0.12)';
+            norm.style.color = state.normalize ? '#000' : '#ccc';
+        }
+        var eng = document.getElementById('am-engine-toggle');
+        if (eng) {
+            eng.textContent = state.engineOn ? 'ON' : 'OFF';
+            eng.style.background = state.engineOn ? '#30d158' : 'rgba(255,255,255,0.12)';
+            eng.style.color = state.engineOn ? '#000' : '#ccc';
+        }
+    }
+
+    window.amSetEqPreset = function (name) {
+        if (!AM_EQ_PRESETS[name]) return;
+        state.preset = name;
+        lsSet('am_eq_preset', name);
+        if (!state.engineOn) { state.engineOn = true; lsSet('am_sound_engine', 'on'); }
+        var el = getAudioEl();
+        if (el && !el.crossOrigin) el.crossOrigin = 'anonymous';
+        applyPresetToFilters();
+        refreshSoundUI();
+        if (typeof showTempMessage === 'function') {
+            showTempMessage('🎧 EQ: ' + (name === 'bass' ? 'Bass+' : name.charAt(0).toUpperCase() + name.slice(1)) +
+                (state.graphReady ? '' : ' (gaana bajte hi lagega)'));
+        }
+    };
+    window.amToggleNormalize = function () {
+        state.normalize = !state.normalize;
+        lsSet('am_normalize', state.normalize ? 'on' : 'off');
+        if (state.graphReady) {
+            if (!state.normalize) {
+                state.currentGain = 1;
+                state.normGain.gain.setTargetAtTime(1, state.ctx.currentTime, 0.1);
+            } else {
+                state.agcTicks = 0;
+            }
+        }
+        refreshSoundUI();
+        if (typeof showTempMessage === 'function') {
+            showTempMessage('🔊 Volume Normalization: ' + (state.normalize ? 'ON' : 'OFF'));
+        }
+    };
+    window.amToggleSoundEngine = function () {
+        state.engineOn = !state.engineOn;
+        lsSet('am_sound_engine', state.engineOn ? 'on' : 'off');
+        var el = getAudioEl();
+        if (el) {
+            if (state.engineOn && !el.crossOrigin) el.crossOrigin = 'anonymous';
+            if (!state.engineOn && !state.graphReady) el.removeAttribute('crossorigin');
+        }
+        applyPresetToFilters(); // OFF = flat + unity gain (transparent)
+        refreshSoundUI();
+        if (typeof showTempMessage === 'function') {
+            showTempMessage(state.engineOn
+                ? '🎧 Sound Engine ON (next gaane se pakka lagega)'
+                : '🎧 Sound Engine OFF — original sound');
+        }
+    };
+    window.__amSound = { state: state, agcStep: agcStep, presets: AM_EQ_PRESETS, refreshSoundUI: refreshSoundUI };
+
+    function boot() {
+        bindAudio(getAudioEl());
+        refreshSoundUI();
+        // Settings khulte hi UI fresh dikhao
+        if (typeof window.openSettings === 'function' && !window.openSettings.__amSoundWrapped) {
+            var orig = window.openSettings;
+            window.openSettings = function () { orig(); refreshSoundUI(); };
+            window.openSettings.__amSoundWrapped = true;
+        }
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+    else boot();
+    setTimeout(boot, 1200);
+})();

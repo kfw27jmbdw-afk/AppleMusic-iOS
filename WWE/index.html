@@ -215,7 +215,8 @@
     <div id="search-backdrop" onclick="closeSearchStack()"></div> </div>
 
 
-    <audio id="main-audio" preload="metadata"></audio>
+    <!-- crossorigin: SOUND ENGINE (EQ + normalization) ke liye zaroori -->
+    <audio id="main-audio" preload="metadata" crossorigin="anonymous"></audio>
 </div>
 
 <div id="action-modal" class="overlay" onclick="if(event.target === this) saveAndCloseModal();" style="display:none; z-index: 90000 !important; pointer-events: auto !important;">
@@ -313,13 +314,32 @@
 </div>
 
 <div id="settings-modal" class="overlay" style="display:none; z-index: 50000 !important;">
-    <div class="modal-content" style="background: rgba(28, 28, 30, 0.95); backdrop-filter: blur(25px); border: 0.5px solid rgba(255,255,255,0.1); border-radius: 25px;">
+    <div class="modal-content" style="background: rgba(28, 28, 30, 0.95); backdrop-filter: blur(25px); border: 0.5px solid rgba(255,255,255,0.1); border-radius: 25px; max-height: 85vh; overflow-y: auto;">
         <div class="modal-header" style="text-align: center;">
             <i class="fas fa-tools" style="font-size: 30px; color: #ff3b30; margin-bottom: 15px;"></i>
             <h3>Developer Settings</h3>
             <p style="font-size: 13px; color: #8e8e93;">Google Cloud Credentials yahan set karein.</p>
         </div>
         
+        <!-- SOUND ENGINE: EQ presets + volume normalization -->
+        <div style="margin-top: 20px; background: rgba(255,255,255,0.05); border: 0.5px solid rgba(255,255,255,0.1); border-radius: 18px; padding: 16px;">
+            <label style="font-size: 11px; color: #ff3b30; font-weight: bold; margin-left: 2px;">🎧 SOUND — EQ PRESET</label>
+            <div style="display: flex; gap: 8px; margin-top: 10px;">
+                <button id="am-eq-clarity" onclick="amSetEqPreset('clarity')" style="flex: 1; padding: 11px 4px; border: none; border-radius: 12px; background: rgba(255,255,255,0.08); color: #ccc; font-size: 13px; cursor: pointer;">Clarity</button>
+                <button id="am-eq-bass" onclick="amSetEqPreset('bass')" style="flex: 1; padding: 11px 4px; border: none; border-radius: 12px; background: rgba(255,255,255,0.08); color: #ccc; font-size: 13px; cursor: pointer;">Bass+</button>
+                <button id="am-eq-flat" onclick="amSetEqPreset('flat')" style="flex: 1; padding: 11px 4px; border: none; border-radius: 12px; background: rgba(255,255,255,0.08); color: #ccc; font-size: 13px; cursor: pointer;">Flat</button>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 16px;">
+                <span style="font-size: 13px; color: #fff;">Volume Normalization<br><span style="font-size: 11px; color: #8e8e93;">Har gaana ek level par</span></span>
+                <button id="am-norm-toggle" onclick="amToggleNormalize()" style="min-width: 58px; padding: 8px 14px; border: none; border-radius: 20px; background: rgba(255,255,255,0.12); color: #ccc; font-size: 12px; font-weight: bold; cursor: pointer;">ON</button>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 14px;">
+                <span style="font-size: 13px; color: #fff;">Sound Engine<br><span style="font-size: 11px; color: #8e8e93;">OFF = original sound</span></span>
+                <button id="am-engine-toggle" onclick="amToggleSoundEngine()" style="min-width: 58px; padding: 8px 14px; border: none; border-radius: 20px; background: rgba(255,255,255,0.12); color: #ccc; font-size: 12px; font-weight: bold; cursor: pointer;">ON</button>
+            </div>
+        </div>
+
+
         <div class="modal-body" style="margin-top: 20px;">
             <div style="margin-bottom: 15px;">
                 <label style="font-size: 11px; color: #ff3b30; font-weight: bold; margin-left: 5px;">GOOGLE API KEY</label>
