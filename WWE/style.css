@@ -1924,7 +1924,7 @@ html, body {
   border-color: #1db954;
 }
 /* Purane bottom nav wrapper ki black patti khatam */
-nav, .bottom-nav, .nav-wrapper, .bottom-bar, footer {
+nav:not(.am-lib-rows), .bottom-nav, .nav-wrapper, .bottom-bar, footer {
     display: none !important;
     height: 0 !important;
     background: transparent !important;
@@ -2276,3 +2276,252 @@ nav, .bottom-nav, .nav-wrapper, .bottom-bar, footer {
         box-sizing: border-box !important;
     }
 }
+
+/* ===== ANIMATED GRADIENT COVER (Apple Music style, 2026-12-30) =====
+   Search: ANIMATED GRADIENT COVER
+   Single color family mesh gradient, halka halka slow animation.
+   Tuning: animation duration .am-grad-blob me (26s/32s/38s),
+   drift kitna hilega @keyframes amGradDrift me. Colors JS se (--g1..--g4). */
+.am-grad-cover{position:relative;overflow:hidden;isolation:isolate;background:linear-gradient(155deg,var(--g2) 0%,var(--g1) 58%,var(--g4) 100%);}
+/* ANIMATED CANVAS COVER: real canvas fluid art, title ke neeche (z-index 1) */
+.am-canvas-cover{position:absolute;inset:0;width:100%;height:100%;display:block;z-index:1;pointer-events:none;}
+.am-grad-blob{position:absolute;border-radius:50%;will-change:transform;pointer-events:none;}
+.am-grad-blob.b1{width:95%;height:95%;left:-30%;top:-35%;background:radial-gradient(circle at center,var(--g3) 0%,transparent 68%);opacity:.85;animation:amGradDrift1 26s ease-in-out infinite alternate;}
+.am-grad-blob.b2{width:100%;height:100%;right:-40%;top:10%;background:radial-gradient(circle at center,var(--g4) 0%,transparent 68%);opacity:.75;animation:amGradDrift2 32s ease-in-out infinite alternate;}
+.am-grad-blob.b3{width:105%;height:105%;left:-20%;bottom:-55%;background:radial-gradient(circle at center,var(--g2) 0%,transparent 70%);opacity:.8;animation:amGradDrift3 38s ease-in-out infinite alternate;}
+.am-grad-cover::after{content:"";position:absolute;inset:0;background:linear-gradient(180deg,rgba(255,255,255,.10) 0%,transparent 32%,transparent 68%,rgba(0,0,0,.30) 100%);pointer-events:none;}
+@keyframes amGradDrift1{from{transform:translate3d(0,0,0) scale(1);}to{transform:translate3d(18%,14%,0) scale(1.12);}}
+@keyframes amGradDrift2{from{transform:translate3d(0,0,0) scale(1.08);}to{transform:translate3d(-16%,18%,0) scale(.96);}}
+@keyframes amGradDrift3{from{transform:translate3d(0,0,0) scale(.97);}to{transform:translate3d(14%,-16%,0) scale(1.14);}}
+.am-grad-brand{position:absolute;left:16px;top:13px;z-index:2;color:rgba(255,255,255,.92);font-size:13px;font-weight:700;letter-spacing:.1px;text-shadow:0 1px 8px rgba(0,0,0,.30);}
+.am-grad-title{position:absolute;left:16px;right:16px;top:38px;z-index:2;color:#fff;font-weight:800;letter-spacing:-.5px;line-height:1.12;text-shadow:0 2px 14px rgba(0,0,0,.30);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;}
+.am-grad-sub{position:absolute;left:16px;right:16px;bottom:13px;z-index:2;color:rgba(255,255,255,.88);font-size:11.5px;font-weight:500;line-height:1.35;text-shadow:0 1px 8px rgba(0,0,0,.35);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
+.am-grad-compact .am-grad-brand{display:none;}
+.am-grad-compact .am-grad-title{left:12px;right:12px;top:12px;}
+@media (prefers-reduced-motion: reduce){.am-grad-blob{animation:none !important;}}
+
+/* ANIMATED CANVAS: playlist ke andar poora page canvas ke upar */
+#library-screen.am-canvas-page #library-content-area{position:relative;z-index:1;background:transparent !important;}
+#library-screen.am-canvas-page #playlist-internal-songs{background:transparent !important;}
+#library-screen.am-canvas-page .playlist-detail-header{background:transparent !important;}
+/* INNER COVER REMOVED + PURI PLAYLIST ISI COLOR SE (Vijay 2026-12-30):
+   andar bada square cover nahi; animated canvas background fixed full-page
+   (top se bottom, song list ke peeche bhi wahi single color), halki dark
+   wash sirf readability ke liye taaki rang neeche tak dikhe. */
+/* FIX: #hsp-bg ab body-level sibling hai (page ke transform/scroll se bahar),
+   isliye selector page ke andar wala nahi raha. z-index page (19400) se
+   just neeche, dock/mini-player (usse upar) bilkul unchanged. */
+#hsp-bg{position:fixed !important;inset:0 !important;height:100dvh !important;z-index:19399 !important;pointer-events:none;}
+#hsp-bg .am-canvas-cover{position:absolute;inset:0;width:100%;height:100%;}
+#home-saavn-pl-page{background:transparent !important;}
+/* Song list par koi dark wash nahi — peeche ka animated color seedha
+   dikhega poori list ke peeche, scroll par bhi (lambi playlist check). */
+#home-saavn-pl-page #hsp-tracks{background:transparent !important;}
+#library-screen.am-canvas-page #am-pl-canvas-bg{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;}
+
+/* SILK SHADER header space (Vijay 2026-12-30): andar animation ke liye
+   square jitni jagah full-bleed — peeche fixed silk canvas animation
+   dikhta hai, uske baad playlist name, Play/Shuffle, phir songs.
+   Tuning: height badlo to animation wali jagah badi/chhoti hogi. */
+.am-silk-header-space{width:100%;height:min(86vw,400px);flex-shrink:0;pointer-events:none;}
+#home-saavn-pl-page .am-silk-header-space{height:min(82vw,380px);}
+
+/* ===== ANIMATION SIRF PLAY/SHUFFLE TAK + BLEND TO SOLID (Vijay 2026-12-30) =====
+   Search: am-pl-blend
+   Header me animated shader (square jagah + name + Play/Shuffle), uske
+   neeche blend layer animation ko dheere-dheere solid same playlist color
+   me ghula deti hai; gaano ke peeche wahi solid color, hard edge nahi.
+   Tuning: blend kitna lamba ho — .am-pl-blend height (58%) aur gradient
+   stops; solid rang JS me amGradientPalette().solid. */
+.am-pl-anim-header{position:relative;overflow:hidden;margin-bottom:0 !important;
+  background:var(--pl-solid,#222) !important;}
+.am-pl-anim-header>.am-canvas-cover{position:absolute;inset:0;width:100%;height:100%;z-index:0;}
+/* PLAYLIST GRADIENT BLACK BAND FIX (Vijay 2026-12-31): pehle blend
+   transparent plateau ke baad seedha dark solid par jaata tha, isliye
+   Play/Shuffle ke neeche kaali patti dikhti thi. Ab lamba multi-stop
+   smoothstep-jaisa fade hai jo header ke bottom se 2px neeche tak
+   jaata hai, aur songs solid usi rang se -1px overlap par shuru hota
+   hai — beech me koi band/edge nahi, kisi bhi playlist me. */
+.am-pl-blend{position:absolute;left:0;right:0;bottom:-2px;height:min(540px,74%);z-index:1;pointer-events:none;
+  background:linear-gradient(180deg,
+    transparent 0%,
+    color-mix(in srgb,var(--pl-solid,#222) 10%,transparent) 30%,
+    color-mix(in srgb,var(--pl-solid,#222) 28%,transparent) 48%,
+    color-mix(in srgb,var(--pl-solid,#222) 52%,transparent) 64%,
+    color-mix(in srgb,var(--pl-solid,#222) 78%,transparent) 80%,
+    color-mix(in srgb,var(--pl-solid,#222) 94%,transparent) 92%,
+    var(--pl-solid,#222) 100%);}
+.am-pl-songs-solid{background:var(--pl-solid,#222);margin-top:-1px;}
+#home-saavn-pl-page{background:var(--pl-solid,#222) !important;}
+#home-saavn-pl-page #hsp-tracks,
+#home-saavn-pl-page #amb-detail-tracks{background:var(--pl-solid,#222) !important;margin-top:-1px;}
+#library-screen.am-canvas-page #playlist-internal-songs{background:var(--pl-solid,#222) !important;margin-top:-1px;}
+#library-screen.am-canvas-page .playlist-detail-header.am-pl-anim-header{background:var(--pl-solid,#222) !important;margin-bottom:0 !important;}
+
+/* ===== LIBRARY DEMO LOOK (Gemini demo v2 port, Vijay 2026-12-30) =====
+   Search: LIBRARY DEMO LOOK
+   Black bg, white, muted .58, divider .14, accent #fa2d48, SF font,
+   safe-area. Sirf #library-screen ke andar scoped hai.
+   Tuning: --am-lib-accent (red), .am-lib-title size, .am-lib-row padding,
+   .am-lib-grid gap/columns, .am-lib-card-cover radius. */
+#library-screen.am-lib-screen{
+  --am-lib-bg:#000; --am-lib-text:#fff; --am-lib-muted:rgba(255,255,255,.58);
+  --am-lib-divider:rgba(255,255,255,.14); --am-lib-accent:#fa2d48;
+  background:var(--am-lib-bg) !important; color:var(--am-lib-text);
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text",sans-serif;
+}
+#library-screen .am-lib-header{
+  display:flex; align-items:center; justify-content:space-between;
+  padding:max(18px,env(safe-area-inset-top)) 20px 8px; margin:0;
+  background:var(--am-lib-bg) !important;
+}
+#library-screen .am-lib-title{font-size:34px; font-weight:800; letter-spacing:-.8px; margin:0; color:#fff;}
+#library-screen .am-lib-edit{
+  color:var(--am-lib-accent); font-size:16px; font-weight:500;
+  background:none; border:none; cursor:pointer; padding:6px 0 6px 12px;
+  font-family:inherit;
+}
+#library-screen #library-content-area{background:#000 !important; padding-bottom:28px;}
+/* !important force: generic nav-hiding rules se rows kabhi na chhupein */
+#library-screen .am-lib-rows{
+  display:block !important; visibility:visible !important;
+  height:auto !important; min-height:0 !important; opacity:1 !important;
+  pointer-events:auto !important;
+  margin:6px 0 26px !important; padding:0 0 0 20px !important;
+}
+#library-screen .am-lib-row{
+  display:flex !important; visibility:visible !important;
+  height:auto !important; opacity:1 !important; pointer-events:auto !important;
+  align-items:center; justify-content:space-between;
+  padding:13px 20px 13px 0; border-bottom:.5px solid var(--am-lib-divider); cursor:pointer;
+}
+#library-screen .am-lib-row:active{opacity:.6;}
+#library-screen .am-lib-row-left{display:flex; align-items:center; gap:14px;}
+#library-screen .am-lib-icon{
+  width:28px; height:28px; display:flex; align-items:center; justify-content:center;
+  color:var(--am-lib-accent); flex-shrink:0;
+}
+#library-screen .am-lib-row-label{font-size:19px; font-weight:400; letter-spacing:-.3px; color:#fff;}
+#library-screen .am-lib-chevron{color:rgba(255,255,255,.32); font-size:20px; font-weight:300;}
+#library-screen .am-lib-recent-title{
+  font-size:22px; font-weight:700; letter-spacing:-.4px; padding:0 20px 14px; margin:0; color:#fff;
+}
+/* RECENTLY ADDED SQUARE CARD FIX: desktop/wide preview me 2-column 1fr
+   se card 896px chaura ho jata tha aur cover square nahi rehta tha.
+   Ab auto-fill columns + card max-width: mobile par 2, wide par zyada
+   columns par har card chhota aur cover hamesha 1/1 square. */
+#library-screen .am-lib-grid{
+  display:grid; grid-template-columns:repeat(auto-fill,minmax(min(160px,calc((100% - 16px)/2)),1fr));
+  gap:16px; padding:0 20px 28px; max-width:960px; margin:0 auto; box-sizing:border-box;
+}
+#library-screen .am-lib-card{cursor:pointer; min-width:0; width:100%; max-width:220px;}
+#library-screen .am-lib-card:active{transform:scale(.97); transition:transform .15s ease;}
+#library-screen .am-lib-card-cover{
+  position:relative; width:100%; height:auto; aspect-ratio:1/1 !important; border-radius:12px; overflow:hidden;
+  background:#141414; box-shadow:0 10px 24px rgba(0,0,0,.5);
+}
+#library-screen .am-lib-card-cover .am-grad-cover{position:absolute; inset:0; width:100%; height:100%; border-radius:12px;}
+#library-screen .am-lib-card-img{position:absolute; inset:0; width:100%; height:100%; object-fit:cover; display:block;}
+#library-screen .am-lib-card-title{
+  margin-top:8px; font-size:14.5px; font-weight:600; color:#fff;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#library-screen .am-lib-card-sub{
+  margin-top:2px; font-size:12.5px; color:var(--am-lib-muted);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#library-screen .am-lib-del{
+  position:absolute; top:8px; left:8px; z-index:5; width:26px; height:26px;
+  border-radius:50%; border:none; background:var(--am-lib-accent); color:#fff;
+  font-size:18px; line-height:1; cursor:pointer;
+  display:flex; align-items:center; justify-content:center;
+}
+#library-screen .am-lib-empty{padding:8px 20px 28px; color:var(--am-lib-muted); font-size:15px;}
+#library-screen .am-lib-empty p{margin:0 0 14px;}
+#library-screen .am-lib-empty-text{text-align:center; padding:40px 20px; color:var(--am-lib-muted);}
+#library-screen .am-lib-new-btn{
+  background:rgba(255,255,255,.12); color:#fff; border:none; border-radius:10px;
+  padding:10px 18px; font-size:15px; font-weight:600; cursor:pointer; font-family:inherit;
+}
+#library-screen .am-lib-edit-new{margin:0 20px 22px; color:var(--am-lib-accent);}
+#library-screen .am-lib-sec-head{padding:max(14px,env(safe-area-inset-top)) 20px 10px;}
+#library-screen .am-lib-back{
+  background:none; border:none; color:var(--am-lib-accent); font-size:16px;
+  font-weight:500; cursor:pointer; padding:4px 0; font-family:inherit;
+}
+#library-screen .am-lib-sec-title{
+  font-size:34px; font-weight:800; letter-spacing:-.8px; margin:2px 0 6px; color:#fff;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#library-screen .am-lib-list{padding-left:20px;}
+#library-screen .am-lib-list-row{
+  display:flex; align-items:center; gap:14px; padding:10px 20px 10px 0;
+  border-bottom:.5px solid var(--am-lib-divider); cursor:pointer;
+}
+#library-screen .am-lib-list-row:active{opacity:.6;}
+#library-screen .am-lib-artist-img{
+  width:48px; height:48px; border-radius:50%; object-fit:cover; flex-shrink:0; background:#1c1c1e;
+}
+#library-screen .am-lib-list-main{flex:1; min-width:0; display:flex; flex-direction:column;}
+#library-screen .am-lib-list-title{
+  font-size:16px; font-weight:500; color:#fff;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+#library-screen .am-lib-list-sub{font-size:12.5px; color:var(--am-lib-muted); margin-top:2px;}
+
+/* RECENTLY ADDED SONGS: naye JioSaavn adds, playlist grid ke niche */
+#library-screen .am-lib-recent-songs{padding-bottom:28px;}
+#library-screen .am-lib-recent-img{width:48px;height:48px;border-radius:8px;object-fit:cover;flex-shrink:0;background:#1c1c1e;}
+
+/* BOTTOM BARS SHAPE: mini player demo geometry only (glass/lens settings unchanged) */
+/* MINI DOUBLE TEXT FIX: purana bg rgba(255,255,255,0.01) + blur(2px) tha, isliye
+   peeche wali song-row ka title/artist sharp dikh kar mini text par overlap
+   hota tha (double-layered). Demo wala glass tint lagaya taaki peeche ka text
+   dab jaye aur sirf mini ka ek title/artist dikhe. Backdrop/filter/dock
+   shader settings bilkul unchanged. */
+#mini-player{
+  left:50% !important; right:auto !important;
+  width:min(404px, calc(100vw - 22px)) !important;
+  max-width:calc(100vw - 22px) !important; /* DOCK RESTORE GLITCH FIX */
+  height:54px !important; border-radius:999px !important;
+  padding:0 16px 0 8px !important; box-sizing:border-box !important;
+  transform:translate3d(-50%,0,0);
+  background:rgba(34,34,38,0.8) !important;
+  isolation:isolate;
+}
+#mini-player .mini-meta{position:relative; z-index:1; min-width:0;}
+#mini-player #mini-title,
+#mini-player #mini-artist{display:block; text-shadow:none;}
+#mini-player.hidden{transform:translate3d(-50%,140%,0) !important;}
+#mini-player .mini-left{margin-right:11px !important; gap:11px;}
+/* MINI EMPTY GREY BLANK: khali mini me photo nahi, plain grey */
+#mini-player #mini-img{width:38px !important;height:38px !important;border-radius:8px !important;margin-right:0 !important;background:#48484a !important;}
+#mini-player #mini-title{font-size:14px !important;font-weight:600 !important;}
+#mini-player #mini-artist{font-size:11.5px !important;}
+#mini-player .mini-right{gap:2px !important;padding-right:0 !important;position:relative;z-index:3;}
+/* MINI CONTROLS HIT AREA: 44x44 button har control, icon tap nahi lega */
+#mini-player .am-mini-ctl{width:44px;height:44px;min-width:44px;min-height:44px;flex:0 0 44px;display:flex;align-items:center;justify-content:center;background:transparent;border:0;padding:0;margin:0;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;position:relative;z-index:3;}
+#mini-player .am-mini-ctl i{pointer-events:none;}
+
+
+/* MINI ALWAYS (Vijay 2026-12-31): mini humesha dikhega, first open
+   par khali (Not Playing) hi sahi. Purana lock hata diya. */
+
+/* RECENTLY ADDED SQUARE CARD (Vijay 2026-12-31): single song bhi
+   playlist jaisa pura square cover card, row nahi */
+#library-screen .am-lib-recent-song-card .am-lib-card-cover{aspect-ratio:1/1;}
+#library-screen .am-lib-recent-song-card .am-lib-card-img{width:100%;height:100%;object-fit:cover;display:block;}
+
+/* BROWSE HEADER ICONS HIDE (Vijay 2026-12-31): settings + plus
+   sirf disappear, DOM/handlers/logic active rahenge. */
+#playlist-screen .playlist-header .header-icons{display:none !important;}
+
+/* BROWSE ALIGNMENT (Vijay 2026-12-31): Browse screen side padding zero,
+   har section apna uniform 20px edge rakhta hai (double padding nahi). */
+#playlist-screen{padding-left:0 !important;padding-right:0 !important;width:100%;box-sizing:border-box}
+#playlist-screen #song-list-container{width:100%;max-width:none;margin:0;box-sizing:border-box}
+
+/* HOME TITLE SIZE (Vijay 2026-12-31): Home word Browse/Library jaisa
+   34px/800, left 20px edge. Teeno headers ek jaise. */
+#home-screen .playlist-header{padding:max(18px,env(safe-area-inset-top)) 20px 12px;margin:0;width:100%;box-sizing:border-box}
+#home-screen .playlist-header h2{font-size:34px;font-weight:800;letter-spacing:-.8px;color:#fff;margin:0}

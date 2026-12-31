@@ -41,24 +41,23 @@
         <div id="recent-played-container"></div>
     </div>
 
-    <div id="library-screen" class="tab-content" style="display:none;">
-        <div class="playlist-header">
-            <h2>Library</h2>
+    <div id="library-screen" class="tab-content am-lib-screen" style="display:none;">
+        <!-- LIBRARY DEMO LOOK (Gemini demo v2, Vijay 2026-12-30): header + Edit,
+             nav rows + Recently Added renderLibraryContent('home') se bante hain.
+             playlist-header class rakhi hai taaki playlist detail ise hide kar sake. -->
+        <div class="playlist-header am-lib-header">
+            <h2 class="am-lib-title">Library</h2>
+            <button class="am-lib-edit" id="am-lib-edit-btn" onclick="amLibToggleEdit()">Edit</button>
         </div>
-        <div class="library-sub-nav">
-            <button class="sub-nav-btn active" onclick="switchLibraryView('down')">DOWNLOADED</button>
-            <button class="sub-nav-btn" onclick="switchLibraryView('playlists')">PLAYLIST</button>
-            <button class="sub-nav-btn" onclick="switchLibraryView('fav')">FAVORITE</button>
-            <button class="sub-nav-btn" onclick="switchLibraryView('all')">ALBUM</button>
-        </div>
-        <div id="library-content-area">
-            <div id="downloaded-list-container"></div>
-        </div>
+        <div id="library-content-area"></div>
     </div>
 
+   <!-- BROWSE BLANK (Vijay 2026-12-30): Browse view khali rahega, yahan
+        kuchh or add hoga baad me. Gaane sirf Library > Songs me dikhenge.
+        Header icons (Settings/Import) rakhe hain taaki access na tute. -->
    <div id="playlist-screen" class="tab-content">
     <div class="playlist-header">
-        <h2>Your Library</h2>
+        <h2>Browse</h2>
         <div class="header-icons">
             <i class="fas fa-cog" onclick="openSettings()" style="cursor: pointer; font-size: 20px; margin-right: 15px; color: #8e8e93;"></i>
             <i class="fas fa-plus" onclick="showImportMenu()" style="cursor: pointer; font-size: 22px;"></i>
@@ -158,19 +157,23 @@
      </div>
  </div>
 
- <div id="mini-player" onclick="maximizePlayer()">
+ <div id="mini-player" style="display:flex;opacity:1;" onclick="amMiniBodyTap(event)"><!-- MINI ALWAYS: first open khali hi sahi, par dikhega -->
 
         <div class="mini-left" style="display: flex; align-items: center; flex: 1; min-width: 0; margin-right: 12px;">
-            <img src="" id="mini-img" style="width: 44px; height: 44px; border-radius: 8px; object-fit: cover; margin-right: 12px; flex-shrink: 0;">
+            <!-- MINI EMPTY GREY BLANK (Vijay 2026-12-31): default koi photo nahi, sirf blank grey -->
+            <img alt="" id="mini-img" style="width: 44px; height: 44px; border-radius: 8px; object-fit: cover; margin-right: 12px; flex-shrink: 0; background: #48484a;">
             <div class="mini-meta" style="display: flex; flex-direction: column; justify-content: center; min-width: 0; flex: 1;">
-                <h4 id="mini-title" style="margin: 0; font-size: 14px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25;">Title</h4>
-                <p id="mini-artist" style="margin: 2px 0 0 0; font-size: 12px; color: rgba(255,255,255,0.68); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.2;">Artist</p>
+                <h4 id="mini-title" style="margin: 0; font-size: 14px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25;">Not Playing</h4>
+                <p id="mini-artist" style="margin: 2px 0 0 0; font-size: 12px; color: rgba(255,255,255,0.68); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.2;">Tap a song to play</p>
             </div>
         </div>
-                <div class="mini-right" onclick="event.stopPropagation();" style="display: flex; align-items: center; gap: 24px; flex-shrink: 0; padding-right: 6px;">
-            <i class="fas fa-step-backward" onclick="prevSong()" style="font-size: 16px; color: rgba(255,255,255,0.9); cursor: pointer;"></i>
-            <i class="fas fa-play" id="mini-play-btn" onclick="togglePlay()" style="font-size: 20px; color: #fff; cursor: pointer;"></i>
-            <i class="fas fa-step-forward" onclick="nextSong()" style="font-size: 16px; color: rgba(255,255,255,0.9); cursor: pointer;"></i>
+                <!-- MINI CONTROLS HIT AREA: 44x44 button har control, icon
+                     pointer-events none — precise tap bhi button par hi
+                     padega, mini body par nahi (maximize nahi hoga). -->
+                <div class="mini-right" style="display: flex; align-items: center; gap: 2px; flex-shrink: 0; padding-right: 0;">
+            <button type="button" class="am-mini-ctl" data-action="prev" aria-label="Previous song" onclick="__amMiniControl(event,'prev')"><i class="fas fa-step-backward" style="font-size: 16px; color: rgba(255,255,255,0.9);"></i></button>
+            <button type="button" class="am-mini-ctl" data-action="toggle" aria-label="Play or pause" onclick="__amMiniControl(event,'toggle')"><i class="fas fa-play" id="mini-play-btn" style="font-size: 20px; color: #fff;"></i></button>
+            <button type="button" class="am-mini-ctl" data-action="next" aria-label="Next song" onclick="__amMiniControl(event,'next')"><i class="fas fa-step-forward" style="font-size: 16px; color: rgba(255,255,255,0.9);"></i></button>
         </div>
 
     </div>

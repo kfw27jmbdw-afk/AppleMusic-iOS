@@ -642,9 +642,19 @@ const SAAVN_ARTIST_MIRRORS = [
   "https://saavn.dev/api/search/artists"
 ];
 
+/* ARTIST REAL PHOTO + SONGS FIX: artist ID se profile/topSongs, song-search chipka nahi */
+const SAAVN_ARTIST_DETAIL_MIRRORS = [
+  "https://saavn.sumit.co/api/artists",
+  "https://jiosaavn-api-privatecvc2.vercel.app/artists",
+  "https://jiosavan-api-with-playlist.vercel.app/api/artists",
+  "https://saavn.dev/api/artists"
+];
+
 const params = new URLSearchParams(window.__VIRTUAL_SEARCH || window.location.search);
 
 let ARTIST_QUERY = (params.get("artist") || DEFAULT_ARTIST).trim();
+let ARTIST_ID = (params.get("id") || params.get("artistId") || "").trim();
+let ARTIST_PHOTO = "";
 let ARTIST_HERO_OVERRIDE = "";
 let CACHE_KEY = makeCacheKey(ARTIST_QUERY);
 
@@ -661,7 +671,7 @@ try { isFav = localStorage.getItem("fav_" + CACHE_KEY) === "true"; } catch (e) {
 const audio = document.getElementById("audio");
 
 function makeCacheKey(name) {
-  return "am_artist_cache_" + name.toLowerCase().trim().replace(/\s+/g, "_");
+  return "am_artist_cache_v2_" + name.toLowerCase().trim().replace(/\s+/g, "_");
 }
 
 function decodeHtml(str) {
@@ -698,8 +708,11 @@ function parseSaavnTrack(item) {
     item.subtitle ||
     ARTIST_QUERY;
 
+  const primaryList = Array.isArray(item.artists?.primary) ? item.artists.primary : [];
   return {
     id: item.id || item.name,
+    primaryIds: primaryList.map(a => String(a.id || "")).filter(Boolean),
+    primaryNames: primaryList.map(a => decodeHtml(a.name || "")).filter(Boolean),
     name: decodeHtml(item.name || item.title || "Untitled"),
     artist: decodeHtml(artists),
     album: decodeHtml(item.album?.name || item.album || "Single"),
@@ -708,6 +721,19 @@ function parseSaavnTrack(item) {
     url: (bestAudio?.url || bestAudio?.link || "").replace(/^http:\/\//i, "https://"),
     img: (bestImg?.url || bestImg?.link || "").replace(/^http:\/\//i, "https://").replace("150x150", "500x500")
   };
+}
+
+/* ARTIST PROFILE LOAD FIX (2026-12-31): zinda mirror aadhi baar khaali
+   result deta hai (200 OK, results/topSongs = []), baaki mirrors mare
+   hue hain (429/402/DNS). Khaali jawab par retry karo, profile phenko mat. */
+const sleepMs = ms => new Promise(r => setTimeout(r, ms));
+async function withRetry(fn, tries = 3, delay = 400) {
+  let lastErr;
+  for (let i = 0; i < tries; i++) {
+    try { return await fn(i); }
+    catch (e) { lastErr = e; if (i < tries - 1) await sleepMs(delay); }
+  }
+  throw lastErr;
 }
 
 async function fetchJsonTimeout(url, ms = 6000) {
@@ -724,36 +750,201 @@ async function fetchJsonTimeout(url, ms = 6000) {
   }
 }
 
+function normName(v) {
+  return decodeHtml(String(v || "")).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+function pickArtistImage(images) {
+  const imgs = Array.isArray(images) ? images : [];
+  const best = imgs.find(i => i.quality === "500x500") || imgs.find(i => i.quality === "150x150") || imgs[imgs.length - 1];
+  const url = (best?.url || best?.link || "").replace(/^http:\/\//i, "https://").replace("150x150", "500x500");
+  // JioSaavn ki default placeholder photo real photo nahi hai
+  if (!url || /artist-default/i.test(url)) return "";
+  return url;
+}
+function trackBelongsToArtist(t) {
+  if (ARTIST_ID && Array.isArray(t.primaryIds) && t.primaryIds.length) {
+    return t.primaryIds.includes(String(ARTIST_ID));
+  }
+  const target = normName(ARTIST_QUERY);
+  if (Array.isArray(t.primaryNames) && t.primaryNames.length) {
+    return t.primaryNames.some(n => normName(n) === target);
+  }
+  // primary data hi na ho to artist string ke hisso me exact naam dhundo
+  return String(t.artist || "").split(/,|&|\bfeat\.?\b|\bft\.?\b/i).some(n => normName(n) === target);
+}
+function dedupeTracks(list) {
+  const seen = new Set();
+  return list.filter(t => {
+    // "Dilbar", 'Dilbar (From "Satyameva Jayate")' jaisi ek hi gaane ki
+    // do entries list me baar-baar na aayein
+    const baseTitle = normName(t.name).replace(/\bfrom\b.*$/, "").trim();
+    const key = baseTitle || String(t.id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+async function resolveArtistProfile() {
+  if (ARTIST_ID && ARTIST_PHOTO) return true;
+  // ID pehle se hai to detail se photo aayegi, search ki zaroorat nahi
+  if (ARTIST_ID) return true;
+  const target = normName(ARTIST_QUERY);
+  const attempts = SAAVN_ARTIST_MIRRORS.map((base) => withRetry(async () => {
+    const json = await fetchJsonTimeout(`${base}?query=${encodeURIComponent(ARTIST_QUERY)}&limit=10`, 6000);
+    const list = json?.data?.results || json?.results || [];
+    if (!Array.isArray(list) || !list.length) throw new Error("Empty");
+    // Exact naam wala hi artist; "X, Y, Dhvani..." type composite entries nahi
+    const exact = list.find(a => normName(a.name || a.title) === target);
+    const starts = list.find(a => {
+      const n = normName(a.name || a.title);
+      return n.startsWith(target + " ") && !/[,|&]/.test(String(a.name || ""));
+    });
+    const hit = exact || starts;
+    if (!hit || !hit.id) throw new Error("No exact artist");
+    return hit;
+  }));
+  try {
+    const hit = await Promise.any(attempts);
+    ARTIST_ID = String(hit.id);
+    ARTIST_PHOTO = pickArtistImage(hit.image) || ARTIST_PHOTO;
+    const canonical = decodeHtml(hit.name || "").trim();
+    if (canonical && normName(canonical) === target) ARTIST_QUERY = canonical;
+    return true;
+  } catch (e) { return false; }
+}
+
+async function fetchArtistDetail() {
+  if (!ARTIST_ID) return null;
+  const attempts = SAAVN_ARTIST_DETAIL_MIRRORS.map(base => (async () => {
+    // topSongs khaali aaye to retry; phir bhi khaali ho to detail
+    // (photo/naam) to bacha lo — pehle yahi phenk diya jata tha aur
+    // hero par gaane ki cover aa jati thi, profile bhi atak jati thi.
+    let lastDetail = null;
+    for (let i = 0; i < 3; i++) {
+      const json = await fetchJsonTimeout(`${base}?id=${encodeURIComponent(ARTIST_ID)}`, 7000);
+      const d = json?.data || json;
+      if (!d || (d.id && String(d.id) !== String(ARTIST_ID))) throw new Error("Wrong artist");
+      lastDetail = d;
+      if (Array.isArray(d.topSongs) && d.topSongs.length) return { d, base };
+      if (i < 2) await sleepMs(400);
+    }
+    if (lastDetail) return { d: lastDetail, base };
+    throw new Error("No detail");
+  })());
+  try {
+    const { d, base } = await Promise.any(attempts);
+    ARTIST_PHOTO = pickArtistImage(d.image) || ARTIST_PHOTO;
+    if (d.name && normName(d.name) === normName(ARTIST_QUERY)) ARTIST_QUERY = decodeHtml(d.name).trim();
+    let tracks = dedupeTracks(
+      (Array.isArray(d.topSongs) ? d.topSongs : []).map(parseSaavnTrack).filter(t => t.url && trackBelongsToArtist(t))
+    );
+    if (!tracks.length) {
+      // topSongs khaali + song-search mara hua ho to singles (album ids)
+      // se asli playable gaane nikalo — Dhvani par yahi hota hai
+      const albumIds = [...(Array.isArray(d.singles) ? d.singles : []), ...(Array.isArray(d.topAlbums) ? d.topAlbums : [])]
+        .map(a => a && a.id).filter(Boolean).slice(0, 12);
+      const albumBase = base.replace(/\/artists$/, "/albums");
+      const settled = await Promise.allSettled(albumIds.map(id =>
+        fetchJsonTimeout(`${albumBase}?id=${encodeURIComponent(id)}`, 7000)
+      ));
+      const albumSongs = [];
+      settled.forEach(s => {
+        if (s.status !== "fulfilled") return;
+        const songs = s.value?.data?.songs || s.value?.songs || [];
+        if (Array.isArray(songs)) albumSongs.push(...songs);
+      });
+      tracks = dedupeTracks(albumSongs.map(parseSaavnTrack).filter(t => t.url && trackBelongsToArtist(t)));
+    }
+    return tracks.length ? tracks : null;
+  } catch (e) { return null; }
+}
+
+async function fetchArtistSongsPage(page = 2) {
+  // Artist ke apne gaane, ID se. API page 0-based hai; humara page 2 = API page 1
+  if (!ARTIST_ID) return [];
+  const apiPage = Math.max(0, page - 1);
+  const attempts = SAAVN_ARTIST_DETAIL_MIRRORS.map((base) => withRetry(async () => {
+    const json = await fetchJsonTimeout(`${base}/${encodeURIComponent(ARTIST_ID)}/songs?page=${apiPage}`, 7000);
+    const list = json?.data?.songs || json?.songs || [];
+    if (!Array.isArray(list) || !list.length) throw new Error("Empty");
+    const parsed = list.map(parseSaavnTrack).filter(t => t.url && trackBelongsToArtist(t));
+    if (!parsed.length) throw new Error("No artist tracks");
+    return parsed;
+  }, 2));
+  try { return await Promise.any(attempts); } catch (e) { return []; }
+}
+
 async function fetchSaavnPage(page = 1, limit = 20) {
-  const promises = SAAVN_SONG_MIRRORS.map(async (base) => {
+  const promises = SAAVN_SONG_MIRRORS.map((base) => withRetry(async () => {
     const url = `${base}?query=${encodeURIComponent(ARTIST_QUERY)}&page=${page}&limit=${limit}`;
     const json = await fetchJsonTimeout(url, 6000);
     const list = json?.data?.results || json?.results || [];
     if (!Array.isArray(list) || list.length === 0) throw new Error("Empty");
-    const parsed = list.map(parseSaavnTrack).filter(t => t.url);
+    // Fallback search bhi sirf wahi gaane rakhega jinke primary artist
+    // me ye artist hai — search result ke baaki gaane chipkenge nahi
+    const parsed = dedupeTracks(list.map(parseSaavnTrack).filter(t => t.url && trackBelongsToArtist(t)));
     if (parsed.length === 0) throw new Error("No playable tracks");
     return parsed;
-  });
+  }));
   return await Promise.any(promises);
 }
 
 async function fetchArtistSuggestions(query) {
-  const promises = SAAVN_ARTIST_MIRRORS.map(async (base) => {
-    const url = `${base}?query=${encodeURIComponent(query)}&limit=8`;
-    const json = await fetchJsonTimeout(url, 5000);
-    const list = json?.data?.results || json?.results || [];
-    if (!Array.isArray(list) || list.length === 0) throw new Error("Empty");
-    return list.map(a => {
-      const imgs = a.image || [];
-      const best = imgs.find(i => i.quality === "500x500") || imgs[imgs.length - 1];
-      return {
-        name: decodeHtml(a.name || a.title || ""),
+  /* CLEAN PARTIAL ARTIST SEARCH: Feat./&/comma composite aur bina-photo
+     junk nahi; partial naam ('Yo Yo', 'Dilj') se sahi singer pehle. */
+  const q = normName(query);
+  if (q.replace(/\s+/g, '').length < 2) return [];
+  const qTokens = q.split(' ').filter(Boolean);
+  const composite = /(?:,|&|\||\/|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b|\band\b)/i;
+  const score = name => {
+    const n = normName(name);
+    if (!n) return -1;
+    if (n === q) return 100;
+    const tokens = n.split(' ').filter(Boolean);
+    for (let start = 0; start + qTokens.length <= tokens.length; start++) {
+      if (qTokens.every((qt, i) => tokens[start + i].startsWith(qt))) {
+        return (start === 0 ? 90 : 72) - start * 3;
+      }
+    }
+    if (qTokens.length === 1 && tokens.some(t => t.startsWith(qTokens[0]))) return 68;
+    return -1;
+  };
+  const clean = list => {
+    const seen = new Set();
+    return (Array.isArray(list) ? list : [])
+      .map((a, idx) => ({
+        id: String(a.id || ""),
+        name: decodeHtml(a.name || a.title || "").trim(),
         role: decodeHtml(a.role || a.description || "Artist"),
-        img: (best?.url || best?.link || DEFAULT_AVATAR).replace(/^http:\/\//i, "https://").replace("150x150", "500x500")
-      };
-    }).filter(a => a.name);
+        img: pickArtistImage(a.image),
+        _score: score(a.name || a.title || ""),
+        _idx: idx
+      }))
+      .filter(a => {
+        if (!a.name || !a.id || a._score < 0 || composite.test(a.name)) return false;
+        if (!a.img && normName(a.name) !== q) return false;
+        const key = normName(a.name);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => (b._score - a._score) || (a._idx - b._idx))
+      .slice(0, 6)
+      .map(({ _score, _idx, ...a }) => ({ ...a, img: a.img || DEFAULT_AVATAR }));
+  };
+  return await new Promise(resolve => {
+    let pending = SAAVN_ARTIST_MIRRORS.length;
+    let done = false;
+    SAAVN_ARTIST_MIRRORS.forEach(async base => {
+      try {
+        const json = await fetchJsonTimeout(`${base}?query=${encodeURIComponent(query)}&limit=12`, 4500);
+        const cleaned = clean(json?.data?.results || json?.results || []);
+        if (!done && cleaned.length) { done = true; resolve(cleaned); return; }
+      } catch (e) {}
+      if (--pending === 0 && !done) resolve([]);
+    });
   });
-  return await Promise.any(promises);
 }
 
 function saveRecentArtist(name) {
@@ -789,7 +980,9 @@ function saveCache() {
     localStorage.setItem(CACHE_KEY, JSON.stringify({
       updatedAt: Date.now(),
       page: currentPage,
-      hero: ARTIST_HERO_OVERRIDE || (songs[0]?.img || ""),
+      hero: ARTIST_PHOTO || ARTIST_HERO_OVERRIDE || (songs[0]?.img || ""),
+      artistId: ARTIST_ID,
+      artistPhoto: ARTIST_PHOTO,
       songs
     }));
   } catch (e) {}
@@ -803,6 +996,8 @@ function loadCache() {
     if (Array.isArray(data?.songs) && data.songs.length > 0) {
       songs = data.songs;
       currentPage = data.page || 1;
+      if (!ARTIST_ID && data.artistId) ARTIST_ID = String(data.artistId);
+      if (!ARTIST_PHOTO && data.artistPhoto) ARTIST_PHOTO = data.artistPhoto;
       if (!ARTIST_HERO_OVERRIDE && data.hero) ARTIST_HERO_OVERRIDE = data.hero;
       seenIds = new Set(songs.map(s => s.id));
       renderAll();
@@ -813,6 +1008,9 @@ function loadCache() {
 }
 
 let isParentPlaying = false;
+let localFallbackPlaying = false;
+let pendingParentSong = null;
+let parentAckTimer = null;
 function rowHTML(s, i) {
   const isAct = i === activeIdx;
   const eqOverlay = isAct
@@ -841,7 +1039,7 @@ function renderAll() {
   updateFavUI();
   if (!songs.length) return;
 
-  document.getElementById("hero-img").src = ARTIST_HERO_OVERRIDE || songs[0].img;
+  document.getElementById("hero-img").src = ARTIST_PHOTO || ARTIST_HERO_OVERRIDE || songs[0].img;
   const totalPlays = songs.reduce((sum, s) => sum + (s.playCount || 0), 0);
   document.getElementById("artist-meta").textContent =
     `${fmtPlays(totalPlays) ? fmtPlays(totalPlays) + " • " : ""}${songs.length} tracks loaded`;
@@ -916,12 +1114,39 @@ function resetUIForLoading() {
 
 async function initArtist() {
   saveRecentArtist(ARTIST_QUERY);
-  if (loadCache()) return;
+  if (loadCache()) {
+    // Cache ke gaane turant dikhao, real photo background me pakki karo
+    resolveArtistProfile().then(async () => {
+      if (!ARTIST_PHOTO) await fetchArtistDetail();
+      if (ARTIST_PHOTO) {
+        document.getElementById("hero-img").src = ARTIST_PHOTO;
+        saveCache();
+      }
+    });
+    return;
+  }
   resetUIForLoading();
   try {
-    const first = await fetchSaavnPage(1, 20);
+    // Mirror khaali jawab de to ek poori retry khud ho jaye,
+    // Vijay ko "Offline" tap karne ki naubat kam aaye
+    let first = null;
+    for (let attempt = 0; attempt < 2 && !(first && first.length); attempt++) {
+      if (attempt) { seenIds.clear(); await sleepMs(700); }
+      // Pehle artist resolve karo (real photo + ID), phir usi ID ke top songs
+      await resolveArtistProfile();
+      first = await fetchArtistDetail();
+      if (first && first.length) {
+        // Top songs ke saath artist ke agle gaane bhi jodo taaki list bhari rahe
+        const more = await fetchArtistSongsPage(2);
+        first = dedupeTracks([...first, ...more]);
+        currentPage = 2;
+      } else {
+        try { first = await fetchSaavnPage(1, 20); } catch (e) { first = null; }
+        currentPage = 1;
+      }
+    }
+    if (!(first && first.length)) throw new Error("No songs");
     songs = first.filter(t => (seenIds.has(t.id) ? false : (seenIds.add(t.id), true)));
-    currentPage = 1;
     saveCache();
     renderAll();
   } catch (e) {
@@ -931,13 +1156,15 @@ async function initArtist() {
   }
 }
 
-function switchArtist(name, heroUrl = "") {
+function switchArtist(name, heroUrl = "", artistId = "") {
   const cleaned = (name || "").trim();
   if (!cleaned) return;
 
   closeArtistSearch();
   ARTIST_QUERY = cleaned;
-  ARTIST_HERO_OVERRIDE = heroUrl || "";
+  ARTIST_ID = String(artistId || "");
+  ARTIST_PHOTO = (heroUrl && !/artist-default/i.test(heroUrl) && heroUrl !== DEFAULT_AVATAR) ? heroUrl : "";
+  ARTIST_HERO_OVERRIDE = ARTIST_PHOTO;
   CACHE_KEY = makeCacheKey(ARTIST_QUERY);
 
   isFav = false;
@@ -953,6 +1180,7 @@ function switchArtist(name, heroUrl = "") {
   try {
     const url = new URL(window.location.href);
     url.searchParams.set("artist", ARTIST_QUERY);
+    if (ARTIST_ID) url.searchParams.set("id", ARTIST_ID); else url.searchParams.delete("id");
     window.history.replaceState({}, "", url.toString());
   } catch (e) {}
 
@@ -1000,7 +1228,7 @@ document.getElementById("artist-search-input").addEventListener("input", (e) => 
         return;
       }
       results.innerHTML = artists.map(a => `
-        <div class="artist-result-row" onclick="switchArtist('${a.name.replace(/'/g, "\\'")}', '${a.img.replace(/'/g, "\\'")}')">
+        <div class="artist-result-row" onclick="switchArtist('${a.name.replace(/'/g, "\\'")}', '${a.img.replace(/'/g, "\\'")}', '${a.id}')">
           <img src="${a.img}" alt="">
           <div style="min-width:0;flex:1;">
             <div class="artist-result-name">${a.name}</div>
@@ -1012,7 +1240,7 @@ document.getElementById("artist-search-input").addEventListener("input", (e) => 
     } catch (err) {
       results.innerHTML = `<div class="status-box" onclick="switchArtist('${q.replace(/'/g, "\\'")}')" style="cursor:pointer;color:var(--am-red);">Tap to open "${q}"</div>`;
     }
-  }, 320);
+  }, 120);
 });
 
 document.getElementById("artist-search-input").addEventListener("keypress", (e) => {
@@ -1030,7 +1258,9 @@ async function loadMoreSongs() {
   btn.textContent = "Loading...";
   try {
     const nextPage = currentPage + 1;
-    const batch = await fetchSaavnPage(nextPage, 20);
+    let batch = await fetchArtistSongsPage(nextPage);
+    if (!batch.length) batch = await fetchSaavnPage(nextPage, 20);
+    batch = dedupeTracks([...songs, ...batch]).slice(songs.length);
     let added = 0;
     batch.forEach(t => {
       if (!seenIds.has(t.id)) {
@@ -1069,39 +1299,76 @@ function goBackFromArtist() {
   }
 }
 
+function showArtistMini(s, playing) {
+  const mp = document.getElementById("mini-player");
+  mp.classList.add("show");
+  document.getElementById("mini-img").src = s.img || DEFAULT_AVATAR;
+  document.getElementById("mini-title").textContent = s.name;
+  document.getElementById("mini-sub").textContent = s.artist || "";
+  document.getElementById("mini-play-icon").className = playing ? "fas fa-pause" : "fas fa-play";
+}
+
+function playLocalFallback(s) {
+  /* ARTIST PROFILE SOUND FIX fallback: parent audible na ho to yahi
+     iframe gaana bajayega. Tap ke time audio element prime ho chuka
+     hota hai, isliye iOS ise rokta nahi. */
+  localFallbackPlaying = true;
+  isParentPlaying = true;
+  showArtistMini(s, true);
+  renderAll();
+  audio.muted = false;
+  audio.volume = 1;
+  if (audio.src !== s.url) audio.src = s.url;
+  audio.load();
+  audio.play()
+    .then(() => { document.getElementById("mini-play-icon").className = "fas fa-pause"; })
+    .catch(() => {
+      localFallbackPlaying = false;
+      isParentPlaying = false;
+      document.getElementById("mini-play-icon").className = "fas fa-play";
+      showToast("Gaana play nahi ho paya, dobara tap karo");
+    });
+  audio.onended = () => nextSong();
+}
+
 function playTrack(index) {
   const s = songs[index];
   if (!s || !s.url) return;
+  activeIdx = index;
 
-  // Main app ke andar khula ho toh playback main player ko hand over karo
   if (window.parent && window.parent !== window) {
-        window.parent.postMessage({
+    // Tap gesture ke andar apna audio element prime karo (volume 0),
+    // taaki parent fail ho to fallback turant baj sake. Parent OK
+    // bole to ye band hi rahega, double sound nahi hoga.
+    localFallbackPlaying = false;
+    pendingParentSong = s;
+    try {
+      audio.pause();
+      audio.src = s.url;
+      audio.muted = true;
+      audio.volume = 0;
+      const prime = audio.play();
+      if (prime && prime.catch) prime.catch(() => {});
+      setTimeout(() => { if (!localFallbackPlaying) { audio.pause(); audio.muted = false; audio.volume = 1; } }, 60);
+    } catch (e) {}
+    renderAll();
+    showArtistMini(s, true);
+    isParentPlaying = true;
+    window.parent.postMessage({
       type: 'PLAY_ARTIST_SONG',
       song: s,
       artistName: ARTIST_QUERY,
       queue: songs
     }, '*');
-
+    clearTimeout(parentAckTimer);
+    parentAckTimer = setTimeout(() => {
+      if (pendingParentSong === s && !localFallbackPlaying) playLocalFallback(s);
+    }, 2600);
     return;
   }
 
-  // Standalone fallback (agar artist.html alag se khula ho)
-  activeIdx = index;
-  renderAll();
-
-  document.getElementById("mini-player").classList.add("show");
-  document.getElementById("mini-img").src = s.img;
-  document.getElementById("mini-title").textContent = s.name;
-  document.getElementById("mini-sub").textContent = s.artist;
-
-  audio.src = s.url;
-  audio.load();
-  audio.play()
-    .then(() => { document.getElementById("mini-play-icon").className = "fas fa-pause"; })
-    .catch(() => { document.getElementById("mini-play-icon").className = "fas fa-play"; });
-  audio.onended = () => nextSong();
+  playLocalFallback(s);
 }
-
 
 function goHomeFromArtist() {
   if (window.parent && window.parent !== window) {
@@ -1112,6 +1379,12 @@ function goHomeFromArtist() {
 }
 
 function togglePlay() {
+  if (localFallbackPlaying || (audio.src && !audio.paused)) {
+    if (audio.paused) { audio.play(); isParentPlaying = true; document.getElementById("mini-play-icon").className = "fas fa-pause"; }
+    else { audio.pause(); isParentPlaying = false; document.getElementById("mini-play-icon").className = "fas fa-play"; }
+    renderAll();
+    return;
+  }
   if (window.parent && window.parent !== window) {
     window.parent.postMessage({ type: 'ARTIST_TOGGLE_PLAY' }, '*');
     return;
@@ -1127,6 +1400,10 @@ function togglePlay() {
 }
 
 function nextSong() {
+  if (localFallbackPlaying) {
+    if (songs.length) playTrack((activeIdx + 1) % songs.length);
+    return;
+  }
   if (window.parent && window.parent !== window) {
     window.parent.postMessage({ type: 'ARTIST_NEXT_SONG' }, '*');
     return;
@@ -1163,12 +1440,28 @@ function showToast(msg) {
 }
 
 window.addEventListener('message', (e) => {
-  if (!e.data || e.data.type !== 'SYNC_PLAYER_STATE') return;
+  if (!e.data) return;
+  if (e.data.type === 'ARTIST_PLAYBACK_OK') {
+    clearTimeout(parentAckTimer);
+    pendingParentSong = null;
+    if (localFallbackPlaying) { audio.pause(); localFallbackPlaying = false; }
+    return;
+  }
+  if (e.data.type === 'ARTIST_PLAYBACK_FAILED') {
+    clearTimeout(parentAckTimer);
+    const s = pendingParentSong || songs[activeIdx];
+    pendingParentSong = null;
+    if (s) playLocalFallback(s);
+    return;
+  }
+  if (e.data.type !== 'SYNC_PLAYER_STATE') return;
+  if (localFallbackPlaying) return; // fallback baj raha hai, parent sync use na kaate
+  if (e.data.isPlaying && pendingParentSong) { clearTimeout(parentAckTimer); pendingParentSong = null; }
   const st = e.data;
   const newPlaying = !!st.isPlaying;
 
   const mp = document.getElementById("mini-player");
-  if (st.song && st.song.name) {
+  if (st.song && st.song.name && (st.miniUnlocked || pendingParentSong)) {
     mp.classList.add("show");
     document.getElementById("mini-img").src = st.song.img || DEFAULT_AVATAR;
     document.getElementById("mini-title").textContent = st.song.name;
