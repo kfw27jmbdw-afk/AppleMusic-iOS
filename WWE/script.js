@@ -403,16 +403,25 @@ function amMergeVaultLibrary(cloudLib, localLib) {
         const out = []; const seen = new Set();
         const localSet = new Set((localList || []).map(e => String(e)));
         const push = (e) => { const k = typeof e + ':' + e; if (!seen.has(k)) { seen.add(k); out.push(e); } };
+        /* MANAGER SYNC FIX (2027-01-01): removal is device ke last
+           sync se NAYA ho to local copy bhi hatao — warna manager/
+           dusre device se hataya gaana merge me union hoke wapas
+           aa jaata tha. Re-add par syncUpdatedAt removal se naya
+           hota hai, isliye wapas add kiya gaana bacha rehta hai. */
+        const removedAfterLocalSync = (e) => {
+            const at = scope && removedEntries[scope + ':' + e];
+            return !!at && (!localSet.has(String(e)) || at > (localLib.syncUpdatedAt || 0));
+        };
         (cloudList || []).forEach(e => {
             if (typeof e === 'number') { if (cleanupAt) { dropped++; return; } push(e); return; }
-            if (scope && removedEntries[scope + ':' + e] && !localSet.has(String(e))) { dropped++; return; }
+            if (removedAfterLocalSync(e)) { dropped++; return; }
             if (amEntryIsTombstoned(e, tomb) || amEntryIsBlockedCloud(e)) { dropped++; return; }
             if (!cloudPostCleanup && cleanupAt && !amEntryIsCloudinary(e) && !allowed.has(e)) {
                 dropped++; tomb.add(String(e)); return;
             }
             push(e);
         });
-        (localList || []).forEach(e => { if (!amEntryIsTombstoned(e, tomb) && !amEntryIsBlockedCloud(e)) push(e); });
+        (localList || []).forEach(e => { if (removedAfterLocalSync(e)) { dropped++; return; } if (!amEntryIsTombstoned(e, tomb) && !amEntryIsBlockedCloud(e)) push(e); });
         return out;
     };
     /* CLOUDFLARE LIBRARY SYNC: deleted playlist tombstone — delete ki hui
@@ -2681,7 +2690,7 @@ let currentModalIndices = [];
    Curated silk mixes. Sab real JioSaavn data (searchJioSaavnTracks),
    real covers. Song tap = mini me play, maximize kabhi nahi.
    Category/hero/mix tap = playlist-jaisi detail list (Play/Shuffle). */
-const AM_BROWSE_CACHE_KEY='am_browse_demo_v4'; /* BROWSE JUNK STRICT: v3 cache junk/duplicates rakhta tha */
+const AM_BROWSE_CACHE_KEY='am_browse_demo_v5'; /* MANAGER 2027-01-01: v4 cache me Remix/Reprise variant ho sakte hain */
 const AM_BROWSE_TTL_MS=6*60*60*1000;
 /* BROWSE CURATED FILTER (Vijay 2026-12-31): 'kahi bhi search result na aaye'
    Playlist/mood khule to curated playlist lage, JioSaavn search results nahi.
@@ -2750,6 +2759,13 @@ function amBrowseCleanTracks(list,def,opts){
     if(!t||!t.url||!t.name)return;
     const base=amBrowseBaseTitle(t.name);
     if(!base||base.split(' ').some(w=>ban.has(w)))return;
+    /* MANAGER JUNK FILTER (2027-01-01): base title bracket/dash ke
+       baad wala hissa kaat deta hai, isliye 'KALYANI (Remix)',
+       'Saiyaara Reprise - Female', 'Ez-Ez Eclipsa Audio' jaise
+       variant nikal jaate the. Hard junk shabd poore title me
+       dekho, bracket ke andar bhi. */
+    const fullWords=String(t.name).toLowerCase().replace(/[^a-z0-9 ]/g,' ').split(/\s+/);
+    if(fullWords.some(w=>['remix','slowed','reverb','karaoke','lofi','mashup','instrumental','ringtone','sped','nightcore','reprise','eclipsa'].includes(w)))return;
     const primary=amBrowsePrimaryArtist(t);
     if(!primary||/various|unknown|ambient|calming|lofi|beats|karaoke/i.test(primary))return;
     /* Curated artist credit me hona chahiye — search me aaya har gaana
@@ -5103,7 +5119,7 @@ function renderSongList(entries, container, msg) {
 let recentPlayed = JSON.parse(localStorage.getItem('recentlyPlayed')) || [];
 let dailyMixIndices = [];
 
-const HOME_SAAVN_CACHE_KEY = 'am_home_saavn_ios26_v4'; // v4: MANAGER JUNK FILTER — artist-based rows, purana search-result cache clear
+const HOME_SAAVN_CACHE_KEY = 'am_home_saavn_ios26_v5'; // v5: MANAGER 2027-01-01 Remix/Reprise/Eclipsa variant filter, purana cache clear
 
 const HOME_QUERY_POOL = {
     playlists: [
@@ -10571,7 +10587,15 @@ function launchArtistOverlay(artistName, artistId) {
 
     const iframe = document.createElement('iframe');
     iframe.id = 'artist-profile-iframe';
-    iframe.src = `./artist.html?artist=${encodeURIComponent(artistName)}${artistId ? '&id=' + encodeURIComponent(artistId) : ''}&embedded=1`;
+    // OTA LIVE UPDATE: cached artist.html ho to wahi, warna bundled file
+    var __otaArtist = null;
+    try { var __b = JSON.parse(localStorage.getItem('am_ota_bundle_v1') || 'null'); if (__b && __b.files) __otaArtist = __b.files['artist.html']; } catch (e) {}
+    if (__otaArtist && window.__amOtaAppliedCommit) {
+        var __q = '?artist=' + encodeURIComponent(artistName) + (artistId ? '&id=' + encodeURIComponent(artistId) : '') + '&embedded=1';
+        iframe.srcdoc = __otaArtist.replace(/<head>/i, '<head><script>window.__VIRTUAL_SEARCH=' + JSON.stringify(__q) + ';<\/script>');
+    } else {
+        iframe.src = `./artist.html?artist=${encodeURIComponent(artistName)}${artistId ? '&id=' + encodeURIComponent(artistId) : ''}&embedded=1`;
+    }
     iframe.style.cssText = 'width:100%;height:100%;border:none;background:#000;';
     overlay.appendChild(iframe);
 
@@ -11660,4 +11684,28 @@ function syncLandscapeQueue() {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
     else boot();
     setTimeout(boot, 1200);
+})();
+
+
+/* ============================================================
+   OTA LIVE UPDATE — boot-ok mark + Settings version (search: OTA LIVE UPDATE)
+   Bootstrap index.html head me hai. Ye module sirf batata hai ki cached
+   code sahi boot ho gaya, taaki kharab bundle fallback na trigger kare.
+   ============================================================ */
+(function () {
+    'use strict';
+    function markGood() {
+        try {
+            if (window.__amOtaAppliedCommit) {
+                localStorage.setItem('am_ota_good_commit', window.__amOtaAppliedCommit);
+                localStorage.removeItem('am_ota_attempts');
+                console.log('[OTA] boot ok, version', window.__amOtaAppliedCommit.slice(0, 7));
+            }
+            var v = document.getElementById('am-ota-version');
+            if (v) v.textContent = 'Version: ' + (window.__amOtaCommit ? window.__amOtaCommit.slice(0, 7) : 'bundled');
+        } catch (e) {}
+    }
+    if (document.readyState === 'complete') setTimeout(markGood, 1500);
+    else window.addEventListener('load', function () { setTimeout(markGood, 1500); });
+    window.amOtaVersion = function () { return window.__amOtaCommit || 'bundled'; };
 })();

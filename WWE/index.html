@@ -1,6 +1,126 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<script>
+/* OTA LIVE UPDATE — GitHub main change = installed app reflect (search: OTA LIVE UPDATE)
+   Flow: launch par GitHub main commit check -> naya ho to WWE 4 files usi commit se
+   download -> sanity check -> localStorage bundle -> ek baar reload -> cached code chalega.
+   Offline/fail = bundled ya last-good cached code. Library data kabhi touch nahi hota. */
+(function () {
+  'use strict';
+  var REPO = 'kfw27jmbdw-afk/AppleMusic-iOS';
+  var BUNDLE_KEY = 'am_ota_bundle_v1';
+  var GOOD_KEY = 'am_ota_good_commit';
+  var TRY_KEY = 'am_ota_attempts';
+  var FILES = ['index.html', 'style.css', 'script.js', 'artist.html'];
+  var host = (location.hostname || '').toLowerCase();
+  var isTestSurface = host.indexOf('codepen') !== -1 || host.indexOf('muse.ai') !== -1;
+  window.__amOtaStatus = '';
+  function setStatus(t) {
+    window.__amOtaStatus = t;
+    var el = document.getElementById('am-ota-status');
+    if (el && t) el.textContent = t;
+    var v = document.getElementById('am-ota-version');
+    if (v) v.textContent = 'Version: ' + (window.__amOtaCommit ? window.__amOtaCommit.slice(0, 7) : 'bundled');
+  }
+  function readBundle() {
+    try { var b = JSON.parse(localStorage.getItem(BUNDLE_KEY) || 'null'); return (b && b.commit && b.files) ? b : null; }
+    catch (e) { return null; }
+  }
+  function sane(files) {
+    return files['index.html'].length > 5000 && files['index.html'].indexOf('settings-modal') !== -1 &&
+      files['index.html'].indexOf('script.js') !== -1 &&
+      files['style.css'].length > 5000 &&
+      files['script.js'].length > 50000 && files['script.js'].indexOf('openSettings') !== -1 &&
+      files['artist.html'].length > 5000 && files['artist.html'].indexOf('ARTIST_QUERY') !== -1;
+  }
+  window.__amOtaSane = sane;
+  // 1) Cached bundle hai aur ye document abhi bundled hai -> cached code se document badlo (ek baar)
+  try {
+    var bundle = readBundle();
+    if (bundle && !isTestSurface && window.__amOtaAppliedCommit !== bundle.commit && sane(bundle.files)) {
+      var good = localStorage.getItem(GOOD_KEY);
+      var tries = {};
+      try { tries = JSON.parse(localStorage.getItem(TRY_KEY) || '{}'); } catch (e) {}
+      if (good !== bundle.commit && (tries[bundle.commit] || 0) >= 2) {
+        // Do baar boot fail = bundle kharab, bundled code par wapas (loop nahi)
+        localStorage.removeItem(BUNDLE_KEY);
+        console.warn('[OTA] bad bundle dropped, bundled code chalega');
+      } else {
+        tries[bundle.commit] = (tries[bundle.commit] || 0) + 1;
+        localStorage.setItem(TRY_KEY, JSON.stringify(tries));
+        var cssUrl = URL.createObjectURL(new Blob([bundle.files['style.css']], { type: 'text/css' }));
+        var jsUrl = URL.createObjectURL(new Blob([bundle.files['script.js']], { type: 'text/javascript' }));
+        var html = bundle.files['index.html']
+          .replace(/href=(["'])style\.css\1/, 'href="' + cssUrl + '"')
+          .replace(/src=(["'])script\.js\1/, 'src="' + jsUrl + '"');
+        html = html.replace(/<head>/i, '<head><script>window.__amOtaAppliedCommit=' +
+          JSON.stringify(bundle.commit) + ';window.__amOtaCommit=' + JSON.stringify(bundle.commit) + ';<\/script>');
+        document.open(); document.write(html); document.close();
+        return;
+      }
+    }
+    window.__amOtaCommit = window.__amOtaAppliedCommit || (bundle && isTestSurface ? null : (bundle ? bundle.commit : null));
+  } catch (e) { console.warn('[OTA] apply failed, bundled code chalega', e); }
+
+  // 2) GitHub check (launch par auto, Settings se manual)
+  var checking = false;
+  window.amOtaCheckNow = function (manual) {
+    if (checking) return Promise.resolve('busy');
+    checking = true;
+    setStatus('Update check ho raha hai…');
+    return fetch('https://api.github.com/repos/' + REPO + '/commits/main', {
+        headers: { 'Accept': 'application/vnd.github+json' }, cache: 'no-store'
+      })
+      .then(function (r) { if (!r.ok) throw new Error('GitHub ' + r.status); return r.json(); })
+      .then(function (data) {
+        var sha = data && data.sha;
+        if (!sha || !/^[0-9a-f]{40}$/.test(sha)) throw new Error('commit nahi mila');
+        if (isTestSurface) {
+          // Pen guard: manual check sirf GitHub latest batayega, pen code stage/reload nahi hoga
+          setStatus('GitHub latest: ' + sha.slice(0, 7) + ' • Pen par auto-update band hai');
+          checking = false;
+          return 'test-surface';
+        }
+        var cur = readBundle();
+        if (cur && cur.commit === sha) { setStatus('App up to date hai ✓'); checking = false; return 'current'; }
+        if (!manual && window.__amOtaCommit === sha) { setStatus('App up to date hai ✓'); checking = false; return 'current'; }
+        setStatus('Naya update mil gaya, download ho raha hai…');
+        var files = {};
+        return FILES.reduce(function (p, name) {
+          return p.then(function () {
+            return fetch('https://raw.githubusercontent.com/' + REPO + '/' + sha + '/WWE/' + name, { cache: 'no-store' })
+              .then(function (r) { if (!r.ok) throw new Error(name + ' ' + r.status); return r.text(); })
+              .then(function (t) { files[name] = t; });
+          });
+        }, Promise.resolve()).then(function () {
+          if (!sane(files)) throw new Error('downloaded code sanity fail');
+          var total = FILES.reduce(function (s, n) { return s + files[n].length; }, 0);
+          if (total > 3000000) throw new Error('bundle bahut bada');
+          localStorage.setItem(BUNDLE_KEY, JSON.stringify({ commit: sha, ts: Date.now(), files: files }));
+          setStatus('Update lag gaya, app reload ho raha hai…');
+          checking = false;
+          if (isTestSurface && !manual) return 'staged';
+          setTimeout(function () { location.reload(); }, 600);
+          return 'updated';
+        });
+      })
+      .catch(function (e) {
+        console.warn('[OTA] check failed (offline?)', e);
+        setStatus('Update check nahi ho paya (net/GitHub). App waise hi chalega.');
+        checking = false;
+        return 'failed';
+      });
+  };
+  if (!isTestSurface) {
+    window.addEventListener('load', function () { setTimeout(function () { window.amOtaCheckNow(false); }, 2500); });
+  } else {
+    console.log('[OTA] test surface (CodePen) par auto-update band hai, Settings se manual check hoga');
+  }
+  window.addEventListener('load', function () { setStatus(window.__amOtaStatus || ''); });
+})();
+</script>
+
  <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 
@@ -342,6 +462,15 @@
             </div>
         </div>
 
+
+        <!-- OTA LIVE UPDATE: GitHub main se app update (search: OTA LIVE UPDATE) -->
+        <div style="margin-top: 16px; background: rgba(255,255,255,0.05); border: 0.5px solid rgba(255,255,255,0.1); border-radius: 18px; padding: 16px;">
+            <label style="font-size: 11px; color: #ff3b30; font-weight: bold; margin-left: 2px;">🔄 LIVE UPDATE</label>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px; gap: 12px;">
+                <span style="font-size: 13px; color: #fff;"><span id="am-ota-version">Version: bundled</span><br><span id="am-ota-status" style="font-size: 11px; color: #8e8e93;">GitHub par naya code aate hi app update ho jayega</span></span>
+                <button id="am-ota-check-btn" onclick="if(window.amOtaCheckNow){window.amOtaCheckNow(true);}else{document.getElementById('am-ota-status').textContent='Update check abhi available nahi hai.';}" style="min-width: 104px; padding: 10px 14px; border: none; border-radius: 20px; background: #ff3b30; color: #fff; font-size: 12px; font-weight: bold; cursor: pointer; flex-shrink: 0;">Check Update</button>
+            </div>
+        </div>
 
         <div class="modal-body" style="margin-top: 20px;">
             <div style="margin-bottom: 15px;">
